@@ -1,14 +1,16 @@
 //! Policy engine: match by host and header values, then block / modify / sign.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use http::header::HeaderName;
 use http::{HeaderMap, HeaderValue, Request, StatusCode};
 use http_body_util::combinators::BoxBody;
 
-use crate::aws_sigv4::AwsSigner;
+use crate::aws_sigv4::AwsSignerProvider;
 use crate::github_app::GithubApp;
+use crate::vault::{ValueSource, VaultClients};
 
 pub type BoxedBody = BoxBody<Bytes, hyper::Error>;
 
@@ -46,6 +48,11 @@ pub enum ValueTemplate {
     /// `${github_app:NAME}` embedded in literal prefix/suffix.
     GithubToken {
         name: String,
+        prefix: String,
+        suffix: String,
+    },
+    VaultSecret {
+        source: ValueSource<String>,
         prefix: String,
         suffix: String,
     },
@@ -100,7 +107,8 @@ pub struct Engine {
     pub policies: Vec<Policy>,
     pub fallback: Fallback,
     pub github: HashMap<String, GithubApp>,
-    pub aws: HashMap<String, AwsSigner>,
+    pub aws: HashMap<String, AwsSignerProvider>,
+    pub vaults: Option<Arc<VaultClients>>,
 }
 
 impl Engine {
@@ -162,6 +170,25 @@ impl Engine {
                             })?;
                             HeaderValue::from_str(&format!("{prefix}{token}{suffix}"))
                                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                        }
+                        ValueTemplate::VaultSecret {
+                            source,
+                            prefix,
+                            suffix,
+                        } => {
+                            let vaults = self
+                                .vaults
+                                .as_ref()
+                                .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+                            let secret = source.resolve_checked(vaults).await.map_err(|e| {
+                                tracing::error!(error = %e, "Vault header secret fetch failed");
+                                StatusCode::BAD_GATEWAY
+                            })?;
+                            if !secret.validity.valid() {
+                                return Err(StatusCode::BAD_GATEWAY);
+                            }
+                            HeaderValue::from_str(&format!("{prefix}{}{suffix}", secret.value))
+                                .map_err(|_| StatusCode::BAD_GATEWAY)?
                         }
                     };
                     req.headers_mut().insert(name.clone(), value);

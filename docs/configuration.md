@@ -16,6 +16,7 @@ fallback: passthrough      # passthrough | block — when no policy matches
 helpers:                   # named credential providers (see helper docs)
   github_apps: {}
   aws_sigv4: {}
+  vault: {}                # optional Vault/OpenBao KV v2 or generic secret providers
 
 policies: []               # first matching policy wins
 ```
@@ -45,6 +46,9 @@ policies:
   surrounded by any literal prefix/suffix (e.g. `token ${github_app:ci}`).
 - Unknown helper names fail startup (`aws_sigv4` action) or the request
   (`${github_app:...}` template) with a clear error.
+
+Policy headers and AWS and GitHub helper fields can also reference Vault/OpenBao
+secrets; see [Vault and OpenBao](vault.md). Existing literal fields remain supported.
 
 ## Full example
 

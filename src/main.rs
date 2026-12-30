@@ -4,6 +4,10 @@ mod config;
 mod github_app;
 mod policy;
 mod proxy;
+mod vault;
+
+#[cfg(test)]
+mod config_tests;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;

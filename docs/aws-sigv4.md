@@ -42,9 +42,8 @@ parameter order does not matter.
 
 - The request **body is buffered** to compute its SHA-256. Fine for API calls;
   avoid routing large uploads (S3 objects) through a signing policy.
-- Credentials are read at startup from the config — no instance metadata or
-  credential chain. If you need rotation, restart or split into a sidecar that
-  rewrites the file.
+- Literal credentials are read from the config at startup. Vault/OpenBao-backed
+  credentials can be refreshed without restarting; see [Vault and OpenBao](vault.md).
 - A wrong `service` or `region` yields a valid signature for the *wrong*
   scope — AWS answers `403 SignatureDoesNotMatch`. Both must match the target
   endpoint.
