@@ -22,3 +22,8 @@ base64 = "0.22"
 time = { version = "0.3", features = ["macros", "parsing", "formatting"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+tokio-tungstenite = "0.26"
+futures-util = "0.3"
+tempfile = "3"

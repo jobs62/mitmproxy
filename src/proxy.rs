@@ -43,6 +43,24 @@ fn error_response(status: StatusCode, msg: &str) -> Response<BoxedBody> {
     res
 }
 
+/// True for an HTTP/1.1 WebSocket upgrade request (RFC 6455 §4.1).
+fn is_websocket_upgrade(req: &Request<BoxedBody>) -> bool {
+    if req.version() != http::Version::HTTP_11 {
+        return false;
+    }
+    let headers = req.headers();
+    let upgrade = headers
+        .get(http::header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("websocket"));
+    let connection = headers
+        .get_all(http::header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade")));
+    upgrade && connection && headers.contains_key(http::header::SEC_WEBSOCKET_KEY)
+}
+
 /// Split an authority `host[:port]`, applying `default_port`.
 fn host_port(authority: &str, default_port: u16) -> (String, u16) {
     match authority.rsplit_once(':') {
@@ -228,14 +246,20 @@ impl Proxy {
         if let Err(status) = self.engine.process(&mut req, &host).await {
             return error_response(status, "policy");
         }
-        // Proxy and hop-by-hop headers must not leak upstream.
+        let websocket = is_websocket_upgrade(&req);
+        // Proxy headers must not leak upstream. `Connection` is hop-by-hop and
+        // is stripped for plain requests, but WebSocket handshakes keep it
+        // (with `Upgrade`/`Sec-WebSocket-*`) so the upstream can switch
+        // protocols.
         for h in [
             http::header::PROXY_AUTHORIZATION,
             http::header::PROXY_AUTHENTICATE,
-            http::header::CONNECTION,
             http::header::HeaderName::from_static("proxy-connection"),
         ] {
             req.headers_mut().remove(h);
+        }
+        if !websocket {
+            req.headers_mut().remove(http::header::CONNECTION);
         }
         if let Some(v) = req.headers_mut().remove(HOST) {
             // Keep Host aligned with the target authority.
@@ -252,6 +276,11 @@ impl Proxy {
                 return error_response(StatusCode::BAD_GATEWAY, "connect failed");
             }
         };
+
+        // Capture the client-side upgrade handle before the request is moved
+        // into `send_request`; the server connection fulfills it once it has
+        // relayed the 101.
+        let client_upgrade = websocket.then(|| hyper::upgrade::on(&mut req));
 
         let res = if tls {
             let server_name = match rustls::pki_types::ServerName::try_from(host.clone()) {
@@ -275,7 +304,7 @@ impl Proxy {
                     }
                 };
             tokio::spawn(async move {
-                if let Err(e) = conn.await {
+                if let Err(e) = conn.with_upgrades().await {
                     tracing::debug!(error = %e, "upstream conn closed");
                 }
             });
@@ -290,7 +319,7 @@ impl Proxy {
                     }
                 };
             tokio::spawn(async move {
-                if let Err(e) = conn.await {
+                if let Err(e) = conn.with_upgrades().await {
                     tracing::debug!(error = %e, "upstream conn closed");
                 }
             });
@@ -298,7 +327,37 @@ impl Proxy {
         };
 
         match res {
-            Ok(r) => r.map(|b| b.boxed()),
+            Ok(mut r) => {
+                if r.status() == StatusCode::SWITCHING_PROTOCOLS {
+                    if let Some(client_upgrade) = client_upgrade {
+                        // Relay the 101 unchanged and tunnel both upgraded
+                        // streams bidirectionally.
+                        let server_upgrade = hyper::upgrade::on(&mut r);
+                        tokio::spawn(async move {
+                            match tokio::try_join!(client_upgrade, server_upgrade) {
+                                Ok((client, server)) => {
+                                    let mut client = TokioIo::new(client);
+                                    let mut server = TokioIo::new(server);
+                                    match tokio::io::copy_bidirectional(&mut client, &mut server)
+                                        .await
+                                    {
+                                        Ok((sent, received)) => {
+                                            tracing::debug!(%host, sent, received, "websocket tunnel closed")
+                                        }
+                                        Err(e) => {
+                                            tracing::debug!(%host, error = %e, "websocket tunnel closed with error")
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    tracing::debug!(%host, error = %e, "websocket upgrade failed to materialize")
+                                }
+                            }
+                        });
+                    }
+                }
+                r.map(|b| b.boxed())
+            }
             Err(e) => {
                 tracing::error!(%host, error = %e, "upstream request failed");
                 error_response(StatusCode::BAD_GATEWAY, "request failed")

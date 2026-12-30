@@ -144,7 +144,9 @@ impl GithubApp {
         .header("content-length", "0")
         .body(
             Full::new(Bytes::new())
-                .map_err(|never| match never {})
+                .map_err(
+                    |never| -> Box<dyn std::error::Error + Send + Sync> { match never {} },
+                )
                 .boxed(),
         )
         .map_err(|e| e.to_string())?;
