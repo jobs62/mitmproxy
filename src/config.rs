@@ -44,9 +44,9 @@ pub struct HelpersConfig {
 pub struct GithubAppConfig {
     pub app_id: ValueSource<u64>,
     pub installation_id: ValueSource<u64>,
-    /// PKCS#8 PEM file, relative to the config file.
+    /// RSA PKCS#1 or PKCS#8 PEM file, relative to the config file.
     pub private_key_file: Option<PathBuf>,
-    /// Inline PKCS#8 PEM (alternative to `private_key_file`).
+    /// Inline RSA PKCS#1 or PKCS#8 PEM (alternative to `private_key_file`).
     pub private_key: Option<ValueSource<String>>,
 }
 
@@ -387,7 +387,7 @@ helpers:
     # myapp:
     #   app_id: 123456
     #   installation_id: 9876543
-    #   private_key_file: myapp.pem   # PKCS#8, relative to this file
+    #   private_key_file: myapp.pem   # RSA PKCS#1 or PKCS#8; relative to this file
   aws_sigv4:
     # myaws:
     #   access_key: AKIA...

@@ -106,11 +106,20 @@ impl std::fmt::Debug for GithubApp {
     }
 }
 
-fn parse_key(pkcs8_pem: &str) -> Result<RsaKeyPair, String> {
+fn parse_key(pem: &str) -> Result<RsaKeyPair, String> {
     use rustls::pki_types::pem::PemObject;
-    let der = rustls::pki_types::PrivatePkcs8KeyDer::from_pem_slice(pkcs8_pem.as_bytes())
-        .map_err(|e| format!("invalid PKCS#8 PEM: {e}"))?;
-    RsaKeyPair::from_pkcs8(der.secret_pkcs8_der()).map_err(|_| "not an RSA PKCS#8 key".to_string())
+    let der = rustls::pki_types::PrivateKeyDer::from_pem_slice(pem.as_bytes())
+        .map_err(|_| "invalid private key PEM (expected PKCS#1 or PKCS#8)".to_string())?;
+    match der {
+        rustls::pki_types::PrivateKeyDer::Pkcs1(key) => {
+            RsaKeyPair::from_der(key.secret_pkcs1_der())
+        }
+        rustls::pki_types::PrivateKeyDer::Pkcs8(key) => {
+            RsaKeyPair::from_pkcs8(key.secret_pkcs8_der())
+        }
+        _ => return Err("expected an RSA PKCS#1 or PKCS#8 private key".to_string()),
+    }
+    .map_err(|_| "invalid RSA PKCS#1 or PKCS#8 private key".to_string())
 }
 
 #[derive(Deserialize)]
@@ -123,10 +132,10 @@ impl GithubApp {
     pub fn new(
         app_id: u64,
         installation_id: u64,
-        pkcs8_pem: &str,
+        pem: &str,
         tls: Arc<rustls::ClientConfig>,
     ) -> Result<Self, String> {
-        let key = parse_key(pkcs8_pem)?;
+        let key = parse_key(pem)?;
         Ok(Self {
             source: CredentialsSource::Static,
             rng: SystemRandom::new(),
@@ -363,6 +372,8 @@ U3X3FbieRAWdTCKciwHC8ut3tbh4cEC6PzvOHsDhg9YMz1oTLbejO/dVpZ8vuH3S\n\
 kVfQZe/FxxelcYWy4kHL7U+NlmZfvMw6zaFF7wRJB70VT6xk28o2+VbDpKOY7WLD\n\
 DaWAtMSgSjTV5X4ZIsugo2Q=\n\
 -----END PRIVATE KEY-----\n";
+    // Same key as TEST_KEY, converted with openssl pkey -traditional.
+    const TEST_KEY_PKCS1: &str = include_str!("../tests/fixtures/github-app-test-key-pkcs1.pem");
 
     use std::collections::HashMap;
     use std::io::Write as _;
@@ -508,15 +519,25 @@ DaWAtMSgSjTV5X4ZIsugo2Q=\n\
 
     #[test]
     fn jwt_is_valid_rs256() {
-        let app = GithubApp::new(42, 7, TEST_KEY, tls()).unwrap();
-        let state = app.state.try_lock().unwrap();
-        let jwt = app.jwt(state.credentials.as_ref().unwrap()).unwrap();
-        assert_eq!(verified_claims(&jwt, TEST_KEY)["iss"], "42");
+        for pem in [TEST_KEY, TEST_KEY_PKCS1] {
+            let app = GithubApp::new(42, 7, pem, tls()).unwrap();
+            let state = app.state.try_lock().unwrap();
+            let jwt = app.jwt(state.credentials.as_ref().unwrap()).unwrap();
+            assert_eq!(verified_claims(&jwt, TEST_KEY)["iss"], "42");
+        }
     }
 
     #[test]
     fn static_constructor_rejects_invalid_pem() {
-        assert!(GithubApp::new(42, 7, "invalid", tls()).is_err());
+        for pem in [
+            "invalid",
+            "-----BEGIN PRIVATE KEY-----\nsecret-invalid-base64!\n-----END PRIVATE KEY-----",
+            "-----BEGIN RSA PRIVATE KEY-----\nAA==\n-----END RSA PRIVATE KEY-----",
+        ] {
+            let error = GithubApp::new(42, 7, pem, tls()).err().unwrap();
+            assert!(!error.contains("secret-invalid-base64"));
+            assert!(!error.contains("AA=="));
+        }
     }
 
     #[tokio::test]
@@ -524,17 +545,19 @@ DaWAtMSgSjTV5X4ZIsugo2Q=\n\
         let tls = tls();
         let vaults =
             Arc::new(VaultClients::new(&HashMap::new(), Path::new("."), tls.clone()).unwrap());
-        let app = GithubApp::new_dynamic(
-            ValueSource::Literal(42),
-            ValueSource::Literal(7),
-            ValueSource::Literal(TEST_KEY.to_string()),
-            vaults,
-            tls,
-        );
-        let fetches = AtomicUsize::new(0);
-        assert_eq!(fake_token(&app, &fetches).await.unwrap(), "42/7/0");
-        assert_eq!(fake_token(&app, &fetches).await.unwrap(), "42/7/0");
-        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+        for pem in [TEST_KEY, TEST_KEY_PKCS1] {
+            let app = GithubApp::new_dynamic(
+                ValueSource::Literal(42),
+                ValueSource::Literal(7),
+                ValueSource::Literal(pem.to_string()),
+                vaults.clone(),
+                tls.clone(),
+            );
+            let fetches = AtomicUsize::new(0);
+            assert_eq!(fake_token(&app, &fetches).await.unwrap(), "42/7/0");
+            assert_eq!(fake_token(&app, &fetches).await.unwrap(), "42/7/0");
+            assert_eq!(fetches.load(Ordering::SeqCst), 1);
+        }
     }
 
     #[tokio::test]
