@@ -57,7 +57,10 @@ fn is_websocket_upgrade(req: &Request<BoxedBody>) -> bool {
         .get_all(http::header::CONNECTION)
         .iter()
         .filter_map(|v| v.to_str().ok())
-        .any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade")));
+        .any(|v| {
+            v.split(',')
+                .any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
+        });
     upgrade && connection && headers.contains_key(http::header::SEC_WEBSOCKET_KEY)
 }
 
@@ -91,12 +94,13 @@ impl Proxy {
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
             }
         }
-        let mut config =
-            ClientConfig::builder_with_provider(rustls::crypto::aws_lc_rs::default_provider().into())
-                .with_safe_default_protocol_versions()
-                .expect("TLS versions")
-                .with_root_certificates(roots)
-                .with_no_client_auth();
+        let mut config = ClientConfig::builder_with_provider(
+            rustls::crypto::aws_lc_rs::default_provider().into(),
+        )
+        .with_safe_default_protocol_versions()
+        .expect("TLS versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
         config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         Ok(config)
     }
@@ -210,8 +214,7 @@ impl Proxy {
         } else {
             format!("{host}:{port}")
         };
-        let mut builder =
-            hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+        let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
         builder
             .http1()
             .preserve_header_case(true)

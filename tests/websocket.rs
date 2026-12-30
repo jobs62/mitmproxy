@@ -20,7 +20,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::protocol::Role;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{WebSocketStream, accept_async};
+use tokio_tungstenite::{accept_async, WebSocketStream};
 
 struct ProxyProc {
     child: Child,
@@ -120,7 +120,10 @@ async fn websocket_echo_through_plain_proxy() {
     let (proxy, _proc) = spawn_proxy("").await;
 
     let (stream, head) = ws_handshake(proxy, echo).await;
-    assert!(head.starts_with("HTTP/1.1 101"), "unexpected response: {head}");
+    assert!(
+        head.starts_with("HTTP/1.1 101"),
+        "unexpected response: {head}"
+    );
     assert!(
         head.to_ascii_lowercase().contains("sec-websocket-accept"),
         "missing Sec-WebSocket-Accept: {head}"
@@ -143,5 +146,8 @@ async fn websocket_handshake_blocked_by_policy() {
     // Policy blocks before any upstream connection is made, so there is no
     // tunnel: the proxy itself answers with the policy status.
     let (_stream, head) = ws_handshake(proxy, echo).await;
-    assert!(head.starts_with("HTTP/1.1 403"), "unexpected response: {head}");
+    assert!(
+        head.starts_with("HTTP/1.1 403"),
+        "unexpected response: {head}"
+    );
 }

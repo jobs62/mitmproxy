@@ -137,9 +137,7 @@ async fn h2_request_via_proxy(
     let target = format!("localhost:{upstream_port}");
     let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
     stream
-        .write_all(
-            format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes(),
-        )
+        .write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
         .await
         .unwrap();
     let mut buf = Vec::new();
@@ -202,20 +200,17 @@ async fn run_case(upstream_alpn: &'static [u8], marker: &'static str) -> (Versio
     let (upstream_port, ca_pem) = spawn_upstream(upstream_alpn, marker).await;
     let dir = tempfile::tempdir().unwrap();
     let (_child, proxy_addr) = spawn_proxy(dir.path(), &ca_pem).await;
-    let (status, version, body) =
-        h2_request_via_proxy(proxy_addr, dir.path(), upstream_port).await;
+    let (status, version, body) = h2_request_via_proxy(proxy_addr, dir.path(), upstream_port).await;
     assert_eq!(status, http::StatusCode::OK, "body: {body:?}");
     (version, body)
 }
 
 #[tokio::test]
 async fn h2_downstream_to_h2_only_upstream() {
-    let (version, body) = tokio::time::timeout(
-        Duration::from_secs(30),
-        run_case(b"h2", "h2-upstream-ok"),
-    )
-    .await
-    .expect("test timed out");
+    let (version, body) =
+        tokio::time::timeout(Duration::from_secs(30), run_case(b"h2", "h2-upstream-ok"))
+            .await
+            .expect("test timed out");
     assert_eq!(version, Version::HTTP_2);
     assert_eq!(body.as_ref(), b"h2-upstream-ok");
 }
