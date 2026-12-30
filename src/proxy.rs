@@ -75,6 +75,21 @@ fn host_port(authority: &str, default_port: u16) -> (String, u16) {
     }
 }
 
+/// Use the origin-form target required by HTTP/1.1 origins, not the proxy URI.
+fn use_origin_form(req: &mut Request<BoxedBody>) {
+    if !req.headers().contains_key(HOST) {
+        // An HTTP/2 client can send :authority without a Host header.
+        let authority = req.uri().authority().expect("forwarding URI authority");
+        let host = http::HeaderValue::from_str(authority.as_str()).expect("valid URI authority");
+        req.headers_mut().insert(HOST, host);
+    }
+    *req.uri_mut() = req
+        .uri()
+        .path_and_query()
+        .cloned()
+        .map_or_else(|| Uri::from_static("/"), Uri::from);
+}
+
 impl Proxy {
     /// Root store + client config for upstream TLS verification. `extra_ca`
     /// is an optional PEM file of additional root certificates (e.g. a
@@ -284,10 +299,6 @@ impl Proxy {
         if !websocket {
             req.headers_mut().remove(http::header::CONNECTION);
         }
-        if let Some(v) = req.headers_mut().remove(HOST) {
-            // Keep Host aligned with the target authority.
-            req.headers_mut().insert(HOST, v);
-        }
 
         tracing::info!(%host, port, method = %req.method(), uri = %req.uri(), "forwarding");
 
@@ -348,6 +359,7 @@ impl Proxy {
                 });
                 sender.send_request(req).await
             } else {
+                use_origin_form(&mut req);
                 let (mut sender, conn) =
                     match hyper::client::conn::http1::handshake(TokioIo::new(tls_stream)).await {
                         Ok(x) => x,
@@ -364,6 +376,7 @@ impl Proxy {
                 sender.send_request(req).await
             }
         } else {
+            use_origin_form(&mut req);
             let (mut sender, conn) =
                 match hyper::client::conn::http1::handshake(TokioIo::new(stream)).await {
                     Ok(x) => x,

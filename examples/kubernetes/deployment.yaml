@@ -1,0 +1,52 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mitmproxy
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: mitmproxy
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: mitmproxy
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: mitmproxy
+          image: mitmproxy:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: proxy
+              containerPort: 3000
+          readinessProbe:
+            tcpSocket:
+              port: proxy
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: config
+              mountPath: /data
+              readOnly: true
+            - name: ca
+              mountPath: /etc/mitmproxy/ca
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: mitmproxy-config
+        - name: ca
+          secret:
+            secretName: mitmproxy-ca
+            defaultMode: 0440

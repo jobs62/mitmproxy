@@ -1,0 +1,11 @@
+listen: 0.0.0.0:3000
+ca_cert: /etc/mitmproxy/ca/ca.pem
+ca_key: /etc/mitmproxy/ca/ca-key.pem
+upstream_ca: /etc/mitmproxy/ca/origin-ca.pem
+fallback: block
+policies:
+  - match:
+      host: origin
+    action:
+      modify:
+        X-Proxy-Test: rewritten-by-mitmproxy
