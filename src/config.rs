@@ -21,6 +21,9 @@ pub struct Config {
     pub ca_cert: PathBuf,
     /// CA private key path (PEM). Generated if missing.
     pub ca_key: PathBuf,
+    /// Extra upstream CA certificates (PEM), added to the webpki root store
+    /// used to verify origin servers. Relative to the config file.
+    pub upstream_ca: Option<PathBuf>,
     /// What to do when no policy matches: `passthrough` (default) or `block`.
     pub fallback: String,
     pub helpers: HelpersConfig,
@@ -83,6 +86,7 @@ impl Default for Config {
             listen: "127.0.0.1:3000".into(),
             ca_cert: "ca.pem".into(),
             ca_key: "ca-key.pem".into(),
+            upstream_ca: None,
             fallback: "passthrough".into(),
             helpers: HelpersConfig::default(),
             policies: Vec::new(),

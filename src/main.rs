@@ -32,8 +32,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let ca = Ca::load_or_generate(&config.ca_cert, &config.ca_key)?;
 
-    let upstream_tls = std::sync::Arc::new(Proxy::upstream_tls_config());
-    let engine = config.build_engine(&config_dir, upstream_tls.clone())?;
+    let upstream_ca = config.upstream_ca.as_deref().map(|p| {
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            config_dir.join(p)
+        }
+    });
+    let upstream_tls = std::sync::Arc::new(Proxy::upstream_tls_config(upstream_ca.as_deref())?);
+    // Engine helpers (GitHub App, etc.) speak HTTP/1.1 only; they must not
+    // offer h2 in ALPN.
+    let mut engine_tls = (*upstream_tls).clone();
+    engine_tls.alpn_protocols = Vec::new();
+    let engine = config.build_engine(&config_dir, std::sync::Arc::new(engine_tls))?;
     tracing::info!(
         policies = engine.policies.len(),
         fallback = ?engine.fallback,

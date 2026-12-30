@@ -142,11 +142,7 @@ impl GithubApp {
         .header("accept", "application/vnd.github+json")
         .header("user-agent", "mitmproxy-rs")
         .header("content-length", "0")
-        .body(
-            Full::new(Bytes::new())
-                .map_err(|never| match never {})
-                .boxed(),
-        )
+        .body(Full::new(Bytes::new()))
         .map_err(|e| e.to_string())?;
         let res = sender.send_request(req).await.map_err(|e| e.to_string())?;
         let status = res.status();
