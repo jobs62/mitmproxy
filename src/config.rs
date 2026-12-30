@@ -25,7 +25,7 @@ pub struct Config {
     /// Extra upstream CA certificates (PEM), added to the webpki root store
     /// used to verify origin servers. Relative to the config file.
     pub upstream_ca: Option<PathBuf>,
-    /// What to do when no policy matches: `passthrough` (default) or `block`.
+    /// What to do when no policy matches: `block` (default) or `passthrough`.
     pub fallback: String,
     pub helpers: HelpersConfig,
     /// First matching policy wins.
@@ -67,12 +67,14 @@ pub struct PolicyConfig {
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct MatchConfig {
-    /// Host suffix (exact or subdomain). Omitted = any host.
+    /// Block rules match subdomains; modifying rules require an exact host.
     pub host: Option<String>,
-    /// Exact header values; `"*"` = must be present.
+    pub port: Option<u16>,
     pub headers: HashMap<String, String>,
+    pub methods: Vec<String>,
+    pub paths: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -113,7 +115,7 @@ impl Default for Config {
             ca_cert: "ca.pem".into(),
             ca_key: "ca-key.pem".into(),
             upstream_ca: None,
-            fallback: "passthrough".into(),
+            fallback: "block".into(),
             helpers: HelpersConfig::default(),
             policies: Vec::new(),
         }
@@ -247,8 +249,49 @@ impl Config {
         }
 
         for (i, pc) in self.policies.iter().enumerate() {
+            let modifies = !matches!(pc.action, ActionConfig::Block { .. });
+            if modifies && engine.fallback != Fallback::Block {
+                return Err(invalid(format!(
+                    "policy #{i}: modify and signing rules require fallback: block"
+                )));
+            }
+            let host = pc.r#match.host.as_ref().map(|h| h.to_ascii_lowercase());
+            if modifies && host.is_none() {
+                return Err(invalid(format!(
+                    "policy #{i}: modify and signing rules require an exact host"
+                )));
+            }
+            if let Some(h) = &host {
+                if h.ends_with('.') || rustls::pki_types::ServerName::try_from(h.clone()).is_err() {
+                    return Err(invalid(format!("policy #{i}: invalid host {h:?}")));
+                }
+            }
+            if pc.r#match.port == Some(0) {
+                return Err(invalid(format!("policy #{i}: port must be nonzero")));
+            }
+            let methods = pc
+                .r#match
+                .methods
+                .iter()
+                .map(|m| {
+                    http::Method::from_bytes(m.as_bytes())
+                        .map_err(|e| invalid(format!("policy #{i}: invalid method {m:?}: {e}")))
+                })
+                .collect::<std::io::Result<Vec<_>>>()?;
+            for path in &pc.r#match.paths {
+                let parsed = path
+                    .parse::<http::uri::PathAndQuery>()
+                    .map_err(|e| invalid(format!("policy #{i}: invalid path {path:?}: {e}")))?;
+                if !path.starts_with('/') || parsed.query().is_some() || parsed.path() != path {
+                    return Err(invalid(format!(
+                        "policy #{i}: path must be an absolute path without a query"
+                    )));
+                }
+            }
             let matcher = Matcher {
-                host: pc.r#match.host.clone(),
+                host,
+                exact_host: modifies,
+                port: pc.r#match.port.or(if modifies { Some(443) } else { None }),
                 headers: pc
                     .r#match
                     .headers
@@ -259,6 +302,8 @@ impl Config {
                             .map_err(|e| invalid(format!("policy #{i} match header {k:?}: {e}")))
                     })
                     .collect::<std::io::Result<Vec<_>>>()?,
+                methods,
+                paths: pc.r#match.paths.clone(),
             };
             let action = match &pc.action {
                 ActionConfig::Block { block } if *block => Action::Block,
@@ -269,28 +314,48 @@ impl Config {
                     modify
                         .iter()
                         .map(|(k, v)| {
-                            Ok((
-                                HeaderName::from_str(k).map_err(|e| {
+                            let name = HeaderName::from_str(k)
+                                .map_err(|e| invalid(format!("policy #{i} header {k:?}: {e}")))?;
+                            if matches!(
+                                name.as_str(),
+                                "host"
+                                    | "content-length"
+                                    | "connection"
+                                    | "proxy-connection"
+                                    | "proxy-authorization"
+                                    | "proxy-authenticate"
+                                    | "keep-alive"
+                                    | "te"
+                                    | "trailer"
+                                    | "transfer-encoding"
+                                    | "upgrade"
+                            ) {
+                                return Err(invalid(format!(
+                                    "policy #{i}: cannot modify hop-by-hop or Host header {k:?}"
+                                )));
+                            }
+                            let template = match v {
+                                HeaderValueConfig::Template(value) => ValueTemplate::parse(value)
+                                    .map_err(|e| {
                                     invalid(format!("policy #{i} header {k:?}: {e}"))
                                 })?,
-                                match v {
-                                    HeaderValueConfig::Template(value) => {
-                                        ValueTemplate::parse(value).map_err(|e| {
-                                            invalid(format!("policy #{i} header {k:?}: {e}"))
-                                        })?
+                                HeaderValueConfig::Vault(value) => {
+                                    vaults.validate_reference(&value.source)?;
+                                    ValueTemplate::VaultSecret {
+                                        source: ValueSource::Vault(Box::new(value.source.clone())),
+                                        prefix: value.prefix.clone(),
+                                        suffix: value.suffix.clone(),
                                     }
-                                    HeaderValueConfig::Vault(value) => {
-                                        vaults.validate_reference(&value.source)?;
-                                        ValueTemplate::VaultSecret {
-                                            source: ValueSource::Vault(Box::new(
-                                                value.source.clone(),
-                                            )),
-                                            prefix: value.prefix.clone(),
-                                            suffix: value.suffix.clone(),
-                                        }
-                                    }
-                                },
-                            ))
+                                }
+                            };
+                            if let ValueTemplate::GithubToken { name, .. } = &template {
+                                if !engine.github.contains_key(name) {
+                                    return Err(invalid(format!(
+                                        "policy #{i}: unknown github_app helper {name:?}"
+                                    )));
+                                }
+                            }
+                            Ok((name, template))
                         })
                         .collect::<std::io::Result<Vec<_>>>()?,
                 ),
@@ -314,8 +379,8 @@ listen: 127.0.0.1:3000
 ca_cert: ca.pem
 ca_key: ca-key.pem
 
-# No policy matches: passthrough (default) or block.
-fallback: passthrough
+# No policy matches: block (default) or passthrough.
+fallback: block
 
 helpers:
   github_apps:
@@ -346,7 +411,7 @@ policies: []
   #     aws_sigv4: myaws
   # - match:
   #     host: ads.example.com
-  #     headers: {}          # omit headers to also block at CONNECT time
+  #     headers: {}          # unconditional block, subject to earlier policies
   #   action:
   #     block: true
 "#;

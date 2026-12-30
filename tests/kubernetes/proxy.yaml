@@ -6,6 +6,7 @@ fallback: block
 policies:
   - match:
       host: origin
+      port: 8443
     action:
       modify:
         X-Proxy-Test: rewritten-by-mitmproxy

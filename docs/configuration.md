@@ -11,7 +11,7 @@ the config file's directory.
 listen: 127.0.0.1:3000     # proxy listen address
 ca_cert: ca.pem            # CA certificate (generated + persisted if missing)
 ca_key: ca-key.pem         # CA private key, written chmod 0600
-fallback: passthrough      # passthrough | block — when no policy matches
+fallback: block            # block (default) | passthrough
 
 helpers:                   # named credential providers (see helper docs)
   github_apps: {}
@@ -26,7 +26,10 @@ policies: []               # first matching policy wins
 ```yaml
 policies:
   - match:
-      host: api.github.com            # optional; exact host or any *.api.github.com
+      host: api.github.com            # exact for modify/sign; block includes subdomains
+      port: 443                       # modify/sign default 443; block default any
+      methods: [GET]                  # optional exact method allowlist
+      paths: [/installation/repositories] # optional exact encoded paths, no query
       headers:                        # optional; ALL must match
         Authorization: "Bearer placeholder"   # exact value
         X-Api-Version: "*"                    # "*" = header present, any value
@@ -38,17 +41,26 @@ policies:
       # aws_sigv4: myaws                           # sign the whole request
 ```
 
-- `match.host` omitted → matches any host.
-- `match.headers` omitted/empty → matches any headers; such a `block` policy is
-  already enforced at `CONNECT` time (before decryption).
-- First matching policy in the list wins; otherwise `fallback` applies.
+- `match.host` may be omitted only for block rules. Block rules also match
+  subdomains; modifying and signing rules match only the exact host and port.
+- Modifying and signing rules require HTTPS and `fallback: block`. This also
+  applies to literal header values, which may contain credentials. `passthrough`
+  is available only without modify/sign rules.
+- `methods` and `paths` restrict matching when present. Paths match the exact
+  encoded request path, excluding the query; they do not constrain query values
+  or request bodies. Empty lists impose no restriction.
+- Conditional policies are evaluated after the CONNECT tunnel is established;
+  the first matching policy wins. Unmatched requests follow `fallback`.
 - A `modify` value may contain at most one `${github_app:NAME}` template,
-  surrounded by any literal prefix/suffix (e.g. `token ${github_app:ci}`).
-- Unknown helper names fail startup (`aws_sigv4` action) or the request
-  (`${github_app:...}` template) with a clear error.
+  surrounded by a literal prefix and suffix. Unknown helpers, invalid hosts and
+  attempts to modify Host or hop-by-hop headers fail at startup.
 
 Policy headers and AWS and GitHub helper fields can also reference Vault/OpenBao
 secrets; see [Vault and OpenBao](vault.md). Existing literal fields remain supported.
+
+These policies do not authenticate clients or prevent use of allowed operations.
+They are not a network firewall: enforce egress separately and protect proxy
+credentials and the CA private key from clients.
 
 ## Full example
 
@@ -94,8 +106,9 @@ policies:
       block: true
 ```
 
-With `fallback: block`, every other request (including unmatched `CONNECT`s)
-gets `403 Forbidden`.
+With `fallback: block`, unmatched requests and CONNECT destinations are refused.
+CONNECTs for request-conditional policies are admitted for inspection; the
+decrypted request is still denied unless a policy matches.
 
 ## Logging
 

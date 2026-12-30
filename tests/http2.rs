@@ -82,9 +82,19 @@ async fn spawn_upstream(alpn: &'static [u8], marker: &'static str) -> (u16, Stri
                             .headers()
                             .get(http::header::HOST)
                             .is_some_and(|host| host == expected_host.as_str());
+                    let valid_http2 = req.uri().scheme_str() == Some("https")
+                        && req
+                            .uri()
+                            .authority()
+                            .is_some_and(|authority| authority.as_str() == expected_host.as_str());
+                    let valid_authority = if alpn == b"h2" {
+                        valid_http2
+                    } else {
+                        valid_http1
+                    };
                     async move {
                         let mut res = Response::new(Full::new(Bytes::from(marker)));
-                        if !valid_target || (alpn != b"h2" && !valid_http1) {
+                        if !valid_target || !valid_authority {
                             *res.status_mut() = http::StatusCode::BAD_REQUEST;
                         }
                         Ok::<_, Infallible>(res)
@@ -120,7 +130,7 @@ async fn spawn_proxy(dir: &Path, upstream_ca_pem: &str) -> (tokio::process::Chil
     let port = free_port();
     std::fs::write(dir.join("upstream-ca.pem"), upstream_ca_pem).unwrap();
     let config = format!(
-        "listen: 127.0.0.1:{port}\nca_cert: ca.pem\nca_key: ca-key.pem\nupstream_ca: upstream-ca.pem\n"
+        "listen: 127.0.0.1:{port}\nca_cert: ca.pem\nca_key: ca-key.pem\nupstream_ca: upstream-ca.pem\nfallback: passthrough\n"
     );
     let config_path = dir.join("config.yaml");
     std::fs::write(&config_path, config).unwrap();
@@ -149,6 +159,7 @@ async fn h2_request_via_proxy(
     proxy_addr: SocketAddr,
     dir: &Path,
     upstream_port: u16,
+    request_uri: &str,
 ) -> (http::StatusCode, Version, Bytes) {
     let target = format!("localhost:{upstream_port}");
     let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
@@ -202,7 +213,7 @@ async fn h2_request_via_proxy(
     tokio::spawn(async move {
         let _ = conn.await;
     });
-    let req = Request::get(format!("https://{target}/hello?via=proxy"))
+    let req = Request::get(request_uri)
         .body(Full::new(Bytes::new()))
         .unwrap();
     let res = sender.send_request(req).await.unwrap();
@@ -216,7 +227,9 @@ async fn run_case(upstream_alpn: &'static [u8], marker: &'static str) -> (Versio
     let (upstream_port, ca_pem) = spawn_upstream(upstream_alpn, marker).await;
     let dir = tempfile::tempdir().unwrap();
     let (_child, proxy_addr) = spawn_proxy(dir.path(), &ca_pem).await;
-    let (status, version, body) = h2_request_via_proxy(proxy_addr, dir.path(), upstream_port).await;
+    let uri = format!("https://localhost:{upstream_port}/hello?via=proxy");
+    let (status, version, body) =
+        h2_request_via_proxy(proxy_addr, dir.path(), upstream_port, &uri).await;
     assert_eq!(status, http::StatusCode::OK, "body: {body:?}");
     (version, body)
 }
@@ -243,4 +256,46 @@ async fn h2_downstream_to_http1_only_upstream() {
     .expect("test timed out");
     assert_eq!(version, Version::HTTP_2);
     assert_eq!(body.as_ref(), b"http1-upstream-ok");
+}
+
+#[tokio::test]
+async fn h2_authority_and_scheme_must_match_connect_destination() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let (upstream_port, ca_pem) = spawn_upstream(b"h2", "bound-authority").await;
+        let dir = tempfile::tempdir().unwrap();
+        let (_child, proxy_addr) = spawn_proxy(dir.path(), &ca_pem).await;
+        let other_port = if upstream_port == u16::MAX {
+            upstream_port - 1
+        } else {
+            upstream_port + 1
+        };
+        for (uri, expected) in [
+            (
+                format!("https://LOCALHOST:{upstream_port}/hello?via=proxy"),
+                http::StatusCode::OK,
+            ),
+            (
+                format!("https://example.com:{upstream_port}/hello?via=proxy"),
+                http::StatusCode::BAD_REQUEST,
+            ),
+            (
+                format!("https://localhost:{other_port}/hello?via=proxy"),
+                http::StatusCode::BAD_REQUEST,
+            ),
+            (
+                format!("http://localhost:{upstream_port}/hello?via=proxy"),
+                http::StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let (status, version, body) =
+                h2_request_via_proxy(proxy_addr, dir.path(), upstream_port, &uri).await;
+            assert_eq!(version, Version::HTTP_2);
+            assert_eq!(status, expected, "{uri}: {body:?}");
+            if status == http::StatusCode::OK {
+                assert_eq!(body.as_ref(), b"bound-authority");
+            }
+        }
+    })
+    .await
+    .expect("test timed out");
 }
