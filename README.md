@@ -1,3 +1,5 @@
+> FULLY VIBECODED dont trust it with shit
+
 # mitmproxy-rs
 
 An HTTP/HTTPS intercepting forward proxy written in Rust (hyper, tokio, rustls, rcgen).
