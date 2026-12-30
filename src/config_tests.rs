@@ -56,7 +56,10 @@ policies:
     let engine = engine(config, Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
     assert!(engine.github.contains_key("ci"));
     let mut req = request();
-    engine.process(&mut req, "example.com").await.unwrap();
+    engine
+        .process(&mut req, "example.com", 443, true)
+        .await
+        .unwrap();
     assert!(req.headers()["authorization"]
         .to_str()
         .unwrap()
@@ -171,20 +174,26 @@ policies:
     );
     let engine = engine(&config, Path::new(".")).unwrap();
     let mut first = request();
-    engine.process(&mut first, "example.com").await.unwrap();
+    engine
+        .process(&mut first, "example.com", 443, true)
+        .await
+        .unwrap();
     assert!(first.headers()["authorization"]
         .to_str()
         .unwrap()
         .contains("Credential=FIRST/"));
     assert_eq!(first.headers()["x-amz-security-token"], "token1");
     let mut cached = request();
-    engine.process(&mut cached, "example.com").await.unwrap();
+    engine
+        .process(&mut cached, "example.com", 443, true)
+        .await
+        .unwrap();
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     tokio::time::sleep(Duration::from_millis(1100)).await;
     let (mut a, mut b) = (request(), request());
     let (ra, rb) = tokio::join!(
-        engine.process(&mut a, "example.com"),
-        engine.process(&mut b, "example.com")
+        engine.process(&mut a, "example.com", 443, true),
+        engine.process(&mut b, "example.com", 443, true)
     );
     ra.unwrap();
     rb.unwrap();
@@ -201,7 +210,10 @@ policies:
     permanent
         .headers_mut()
         .insert("x-amz-security-token", "stale".parse().unwrap());
-    engine.process(&mut permanent, "example.com").await.unwrap();
+    engine
+        .process(&mut permanent, "example.com", 443, true)
+        .await
+        .unwrap();
     assert!(permanent.headers()["authorization"]
         .to_str()
         .unwrap()
@@ -211,7 +223,7 @@ policies:
     tokio::time::sleep(Duration::from_millis(1100)).await;
     let mut expired = request();
     assert_eq!(
-        engine.process(&mut expired, "example.com").await,
+        engine.process(&mut expired, "example.com", 443, true).await,
         Err(StatusCode::BAD_GATEWAY)
     );
     assert!(!expired.headers().contains_key("authorization"));
@@ -271,7 +283,7 @@ policies:
     let engine = engine(&config, Path::new(".")).unwrap();
     let mut req = request();
     assert_eq!(
-        engine.process(&mut req, "example.com").await,
+        engine.process(&mut req, "example.com", 443, true).await,
         Err(StatusCode::BAD_GATEWAY)
     );
     assert!(!req.headers().contains_key("authorization"));
@@ -344,7 +356,10 @@ policies:
     );
     let engine = engine(&config, Path::new(".")).unwrap();
     let mut req = request();
-    engine.process(&mut req, "example.com").await.unwrap();
+    engine
+        .process(&mut req, "example.com", 443, true)
+        .await
+        .unwrap();
     assert_eq!(
         req.headers()["authorization"],
         "Bearer ${github_app:not-a-template}!"
@@ -352,7 +367,7 @@ policies:
     for _ in 0..2 {
         let mut req = request();
         assert_eq!(
-            engine.process(&mut req, "example.com").await,
+            engine.process(&mut req, "example.com", 443, true).await,
             Err(StatusCode::BAD_GATEWAY)
         );
         assert!(!req.headers().contains_key("authorization"));

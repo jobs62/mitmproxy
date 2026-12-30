@@ -15,6 +15,7 @@ the token until 60 seconds before `expires_at`.
 3. Configure:
 
 ```yaml
+fallback: block
 helpers:
   github_apps:
     ci:                                  # name used in templates
@@ -45,9 +46,9 @@ curl -x http://127.0.0.1:3000 --cacert ca.pem \
   https://api.github.com/installation/repositories
 ```
 
-Only requests whose `Authorization` header matches the configured value exactly
-are rewritten — requests already carrying a real token pass through untouched
-(order a second, header-less policy after this one to handle those).
+Only requests whose `Authorization` header matches exactly are rewritten.
+Other requests are blocked unless another policy permits them. The rule matches
+only the exact HTTPS host on port 443 by default, not its subdomains.
 
 ## Notes
 

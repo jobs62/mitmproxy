@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use http::header::HeaderName;
-use http::{HeaderMap, HeaderValue, Request, StatusCode};
+use http::{HeaderValue, Method, Request, StatusCode};
 use http_body_util::combinators::BoxBody;
 
 use crate::aws_sigv4::AwsSignerProvider;
@@ -16,28 +16,46 @@ pub type BoxedBody = BoxBody<Bytes, hyper::Error>;
 
 #[derive(Debug)]
 pub struct Matcher {
-    /// Host suffix; `None` matches any host.
+    /// Host suffix for block rules, exact host for modifying rules.
     pub host: Option<String>,
-    /// Exact header values; `"*"` = header must be present.
+    pub exact_host: bool,
+    pub port: Option<u16>,
     pub headers: Vec<(HeaderName, String)>,
+    pub methods: Vec<Method>,
+    /// Exact, encoded paths; the query string is not matched.
+    pub paths: Vec<String>,
 }
 
 impl Matcher {
-    fn host_matches(suffix: &str, host: &str) -> bool {
-        host == suffix || host.ends_with(&format!(".{suffix}"))
+    fn matches_destination(&self, host: &str, port: u16) -> bool {
+        if self.port.is_some_and(|p| p != port) {
+            return false;
+        }
+        match &self.host {
+            None => true,
+            Some(expected) if host.eq_ignore_ascii_case(expected) => true,
+            Some(expected) if !self.exact_host => host
+                .strip_suffix(expected.as_str())
+                .is_some_and(|prefix| prefix.ends_with('.')),
+            Some(_) => false,
+        }
     }
 
-    pub fn matches(&self, host: &str, headers: &HeaderMap) -> bool {
-        if let Some(h) = &self.host {
-            if !Self::host_matches(h, host) {
-                return false;
-            }
-        }
-        self.headers
-            .iter()
-            .all(|(name, expected)| match headers.get(name) {
-                Some(v) => expected == "*" || v.to_str().is_ok_and(|s| s == expected),
-                None => false,
+    fn is_conditional(&self) -> bool {
+        !self.headers.is_empty() || !self.methods.is_empty() || !self.paths.is_empty()
+    }
+
+    fn matches(&self, host: &str, port: u16, req: &Request<BoxedBody>) -> bool {
+        self.matches_destination(host, port)
+            && (self.methods.is_empty() || self.methods.contains(req.method()))
+            && (self.paths.is_empty() || self.paths.iter().any(|p| p == req.uri().path()))
+            && self.headers.iter().all(|(name, expected)| {
+                let values = req.headers().get_all(name);
+                let mut values = values.iter();
+                match (values.next(), values.next()) {
+                    (Some(v), None) => expected == "*" || v.to_str().is_ok_and(|s| s == expected),
+                    _ => false,
+                }
             })
     }
 }
@@ -97,8 +115,8 @@ pub struct Policy {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Fallback {
-    #[default]
     PassThrough,
+    #[default]
     Block,
 }
 
@@ -112,15 +130,14 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// CONNECT-time decision. Only a header-less match can be decided here;
-    /// header-conditional policies are evaluated per decrypted request.
-    pub fn blocks_connect(&self, host: &str) -> bool {
-        let empty = HeaderMap::new();
+    /// Defer request-conditional decisions until after TLS interception.
+    pub fn blocks_connect(&self, host: &str, port: u16) -> bool {
         match self
             .policies
             .iter()
-            .find(|p| p.matcher.matches(host, &empty))
+            .find(|p| p.matcher.matches_destination(host, port))
         {
+            Some(p) if p.matcher.is_conditional() => false,
             Some(p) => matches!(p.action, Action::Block),
             None => matches!(self.fallback, Fallback::Block),
         }
@@ -132,11 +149,13 @@ impl Engine {
         &self,
         req: &mut Request<BoxedBody>,
         host: &str,
+        port: u16,
+        tls: bool,
     ) -> Result<(), StatusCode> {
         let action = match self
             .policies
             .iter()
-            .find(|p| p.matcher.matches(host, req.headers()))
+            .find(|p| p.matcher.matches(host, port, req))
         {
             Some(p) => &p.action,
             None => {
@@ -146,6 +165,10 @@ impl Engine {
                 }
             }
         };
+        // Modify rules can contain literal secrets, not just helper templates.
+        if !tls && !matches!(action, Action::Block) {
+            return Err(StatusCode::FORBIDDEN);
+        }
         match action {
             Action::Block => {
                 tracing::info!(%host, "blocked by policy");

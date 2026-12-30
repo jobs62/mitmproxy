@@ -2,8 +2,9 @@
 
 The proxy reads secrets from Vault or OpenBao using a token stored in a local
 file. It supports KV v2 and generic read endpoints, including endpoints that
-issue dynamic credentials. Existing literal and file-based configurations remain
-valid without Vault. The proxy does not renew leases; it fetches replacements.
+issue dynamic credentials. The proxy does not renew leases; it fetches replacements.
+Modify and signing policies require `fallback: block` and match only their exact
+HTTPS host and port; configurations using `fallback: passthrough` must change.
 
 ## Configuration
 

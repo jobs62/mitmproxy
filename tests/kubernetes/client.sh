@@ -20,13 +20,15 @@ assert_equal() {
     fi
 }
 
-for url in http://origin:8080/ https://origin:8443/; do
-    if ! body=$(request --fail-with-body --cacert /tmp/proxy-ca.pem "$url"); then
-        printf '%s forwarding failed: %s\n' "$url" "$body" >&2
-        exit 1
-    fi
-    assert_equal "$url response" rewritten-by-mitmproxy "$body"
-done
+url=https://origin:8443/
+if ! body=$(request --fail-with-body --cacert /tmp/proxy-ca.pem "$url"); then
+    printf '%s forwarding failed: %s\n' "$url" "$body" >&2
+    exit 1
+fi
+assert_equal "$url response" rewritten-by-mitmproxy "$body"
+
+code=$(request --output /dev/null --write-out '%{http_code}' http://origin:8080/)
+assert_equal 'plaintext credential rule status' 403 "$code"
 
 status=0
 request --no-show-error --output /dev/null https://origin:8443/ || status=$?
@@ -40,4 +42,4 @@ code=$(request --no-show-error --output /dev/null --write-out '%{http_connect}' 
 assert_equal 'blocked HTTPS (curl exit code)' 56 "$status"
 assert_equal 'blocked HTTPS CONNECT status' 403 "$code"
 
-printf 'HTTP and HTTPS forwarding, CA trust, and policy rejection passed\n'
+printf 'HTTPS forwarding, plaintext rejection, CA trust, and policy rejection passed\n'

@@ -1,11 +1,13 @@
 # Run mitmproxy on Kubernetes
 
 The [example manifests](../examples/kubernetes) deploy a forward proxy behind a
-`ClusterIP` Service on port 3000. The example permits `example.com` and its
-subdomains, adds an `X-Mitmproxy-Example: kubernetes` request header, and blocks
-unmatched destinations. It does not authenticate clients. Do not expose it with
+`ClusterIP` Service on port 3000. The example permits the exact HTTPS origin
+`example.com:443`, adds an `X-Mitmproxy-Example: kubernetes` request header, and
+blocks unmatched destinations. It does not authenticate clients. Do not expose it with
 an Ingress, NodePort, or LoadBalancer; use a NetworkPolicy to restrict which Pods
 can reach an instance outside a disposable cluster.
+The proxy is not an egress firewall or a security boundary for clients that can
+use it. Use narrowly scoped credentials and enforce egress separately.
 
 ## Load the image
 
@@ -102,6 +104,6 @@ After loading the image into a kind cluster as above, run:
 bash tests/kubernetes/e2e.sh kind-mitmproxy
 ```
 
-The test creates and cleans up its own namespace. It exercises the same manifests
-with an in-cluster origin and client, verifying HTTP and HTTPS forwarding, header
-rewrites, certificate trust, and policy rejection without a public origin.
+The test creates and cleans up its own namespace. It verifies HTTPS forwarding,
+header rewrites, plaintext rejection, certificate trust, and policy rejection
+without a public origin.

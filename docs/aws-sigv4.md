@@ -7,6 +7,7 @@ IAM auth, Lambda URLs, S3, …) through the proxy.
 ## Setup
 
 ```yaml
+fallback: block
 helpers:
   aws_sigv4:
     prod:                              # name used in the policy action
