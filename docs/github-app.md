@@ -9,7 +9,7 @@ the token until 60 seconds before `expires_at`.
 
 1. GitHub → Settings → Developer settings → GitHub Apps → your app:
    - note the **App ID**
-   - generate a **private key** (PKCS#8 PEM download)
+   - generate a **private key** (RSA PKCS#1 PEM download; PKCS#8 also works)
 2. Install the app on the target org/repo; the installation ID is in the URL:
    `https://github.com/organizations/<org>/settings/installations/<installation_id>`
 3. Configure:
@@ -22,9 +22,10 @@ helpers:
       app_id: 123456
       installation_id: 87654321
       private_key_file: ci-app.pem       # relative to the config file
-      # private_key: |                   # or inline
-      #   -----BEGIN PRIVATE KEY-----
+      # private_key: |                   # or inline; preserve PEM line breaks
+      #   -----BEGIN RSA PRIVATE KEY-----
       #   ...
+      #   -----END RSA PRIVATE KEY-----
 
 policies:
   - match:
