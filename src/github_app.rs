@@ -298,7 +298,20 @@ impl GithubApp {
             .connect(server_name, stream)
             .await
             .map_err(|e| format!("TLS api.github.com: {e}"))?;
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls_stream))
+        self.exchange_token(jwt, installation_id, TokioIo::new(tls_stream))
+            .await
+    }
+
+    async fn exchange_token<T>(
+        &self,
+        jwt: &str,
+        installation_id: u64,
+        io: T,
+    ) -> Result<Cached, String>
+    where
+        T: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+    {
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
             .await
             .map_err(|e| e.to_string())?;
         tokio::spawn(async move {
@@ -309,6 +322,7 @@ impl GithubApp {
             "https://api.github.com/app/installations/{}/access_tokens",
             installation_id
         ))
+        .header(http::header::HOST, "api.github.com")
         .header("authorization", format!("Bearer {jwt}"))
         .header("accept", "application/vnd.github+json")
         .header("user-agent", "mitmproxy-rs")
@@ -396,6 +410,45 @@ DaWAtMSgSjTV5X4ZIsugo2Q=\n\
             .with_root_certificates(rustls::RootCertStore::empty())
             .with_no_client_auth(),
         )
+    }
+
+    #[tokio::test]
+    async fn token_exchange_sends_host_header() {
+        use std::convert::Infallible;
+
+        let (client, server) = tokio::io::duplex(4096);
+        let server = tokio::spawn(async move {
+            hyper::server::conn::http1::Builder::new()
+                .serve_connection(
+                    TokioIo::new(server),
+                    service_fn(|req: Request<hyper::body::Incoming>| async move {
+                        let valid = req.method() == http::Method::POST
+                            && req.uri().path() == "/app/installations/7/access_tokens"
+                            && req.headers().get(http::header::HOST).is_some_and(|v| v == "api.github.com")
+                            && req.headers().get(http::header::AUTHORIZATION).is_some_and(|v| v == "Bearer test-jwt");
+                        let (status, body) = if valid {
+                            (StatusCode::CREATED, r#"{"token":"installation-token","expires_at":"2030-01-01T00:00:00Z"}"#)
+                        } else {
+                            (StatusCode::BAD_REQUEST, "invalid request")
+                        };
+                        Ok::<_, Infallible>(http::Response::builder()
+                            .status(status)
+                            .body(Full::new(Bytes::from_static(body.as_bytes())))
+                            .unwrap())
+                    }),
+                )
+                .await
+                .unwrap();
+        });
+
+        let app = GithubApp::new(42, 7, TEST_KEY, tls()).unwrap();
+        let token = app
+            .exchange_token("test-jwt", 7, TokioIo::new(client))
+            .await
+            .unwrap();
+        assert_eq!(token.token, "installation-token");
+        assert_eq!(token.expires_at_unix, 1_893_456_000);
+        server.await.unwrap();
     }
 
     struct TokenFile(PathBuf);
