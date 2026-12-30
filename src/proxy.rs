@@ -11,7 +11,7 @@ use http_body_util::{BodyExt, Empty};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper::upgrade::Upgraded;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustls::ClientConfig;
 use tokio::net::TcpStream;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
@@ -55,15 +55,32 @@ fn host_port(authority: &str, default_port: u16) -> (String, u16) {
 }
 
 impl Proxy {
-    /// Root store + client config for upstream TLS verification.
-    pub fn upstream_tls_config() -> ClientConfig {
+    /// Root store + client config for upstream TLS verification. `extra_ca`
+    /// is an optional PEM file of additional root certificates (e.g. a
+    /// private CA for test origins). ALPN advertises h2 with http/1.1
+    /// fallback.
+    pub fn upstream_tls_config(
+        extra_ca: Option<&std::path::Path>,
+    ) -> std::io::Result<ClientConfig> {
         let mut roots = rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        ClientConfig::builder_with_provider(rustls::crypto::aws_lc_rs::default_provider().into())
-            .with_safe_default_protocol_versions()
-            .expect("TLS versions")
-            .with_root_certificates(roots)
-            .with_no_client_auth()
+        if let Some(path) = extra_ca {
+            let mut reader = std::io::BufReader::new(std::fs::File::open(path)?);
+            for cert in rustls_pemfile::certs(&mut reader) {
+                let cert = cert?;
+                roots
+                    .add(cert)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            }
+        }
+        let mut config =
+            ClientConfig::builder_with_provider(rustls::crypto::aws_lc_rs::default_provider().into())
+                .with_safe_default_protocol_versions()
+                .expect("TLS versions")
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        Ok(config)
     }
 
     pub fn new(ca: Ca, engine: Engine, upstream_tls: Arc<ClientConfig>) -> Self {
@@ -164,7 +181,7 @@ impl Proxy {
         .expect("TLS versions")
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(Resolver(certified_key)));
-        server_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        server_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         let tls = TlsAcceptor::from(Arc::new(server_config))
             .accept(TokioIo::new(upgraded))
             .await?;
@@ -175,10 +192,14 @@ impl Proxy {
         } else {
             format!("{host}:{port}")
         };
-        hyper::server::conn::http1::Builder::new()
+        let mut builder =
+            hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+        builder
+            .http1()
             .preserve_header_case(true)
-            .title_case_headers(true)
-            .serve_connection(
+            .title_case_headers(true);
+        builder
+            .serve_connection_with_upgrades(
                 TokioIo::new(tls),
                 service_fn(move |req| {
                     let proxy = proxy.clone();
@@ -190,7 +211,6 @@ impl Proxy {
                     }
                 }),
             )
-            .with_upgrades()
             .await?;
         Ok(())
     }
@@ -266,20 +286,51 @@ impl Proxy {
                     return error_response(StatusCode::BAD_GATEWAY, "upstream TLS failed");
                 }
             };
-            let (mut sender, conn) =
-                match hyper::client::conn::http1::handshake(TokioIo::new(tls_stream)).await {
+            if tls_stream.get_ref().1.alpn_protocol() == Some(b"h2") {
+                // h2 forbids connection-scoped headers; :authority (derived
+                // from the absolute URI by hyper) replaces Host.
+                for h in [
+                    HOST,
+                    http::header::HeaderName::from_static("keep-alive"),
+                    http::header::TRANSFER_ENCODING,
+                    http::header::UPGRADE,
+                ] {
+                    req.headers_mut().remove(h);
+                }
+                let (mut sender, conn) = match hyper::client::conn::http2::handshake(
+                    TokioExecutor::new(),
+                    TokioIo::new(tls_stream),
+                )
+                .await
+                {
                     Ok(x) => x,
                     Err(e) => {
-                        tracing::error!(%host, error = %e, "upstream handshake failed");
+                        tracing::error!(%host, error = %e, "upstream h2 handshake failed");
                         return error_response(StatusCode::BAD_GATEWAY, "handshake failed");
                     }
                 };
-            tokio::spawn(async move {
-                if let Err(e) = conn.await {
-                    tracing::debug!(error = %e, "upstream conn closed");
-                }
-            });
-            sender.send_request(req).await
+                tokio::spawn(async move {
+                    if let Err(e) = conn.await {
+                        tracing::debug!(error = %e, "upstream conn closed");
+                    }
+                });
+                sender.send_request(req).await
+            } else {
+                let (mut sender, conn) =
+                    match hyper::client::conn::http1::handshake(TokioIo::new(tls_stream)).await {
+                        Ok(x) => x,
+                        Err(e) => {
+                            tracing::error!(%host, error = %e, "upstream handshake failed");
+                            return error_response(StatusCode::BAD_GATEWAY, "handshake failed");
+                        }
+                    };
+                tokio::spawn(async move {
+                    if let Err(e) = conn.await {
+                        tracing::debug!(error = %e, "upstream conn closed");
+                    }
+                });
+                sender.send_request(req).await
+            }
         } else {
             let (mut sender, conn) =
                 match hyper::client::conn::http1::handshake(TokioIo::new(stream)).await {
