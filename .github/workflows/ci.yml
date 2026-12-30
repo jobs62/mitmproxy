@@ -21,3 +21,23 @@ jobs:
 
       - name: test
         run: nix develop --command cargo test
+
+  kubernetes:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: DeterminateSystems/nix-installer-action@v16
+
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: kubernetes-e2e
+
+      - name: Build and load proxy image
+        run: |
+          nix build .#docker
+          docker load < result
+          kind load docker-image mitmproxy:latest --name kubernetes-e2e
+
+      - name: Test proxy on Kubernetes
+        run: bash tests/kubernetes/e2e.sh kind-kubernetes-e2e

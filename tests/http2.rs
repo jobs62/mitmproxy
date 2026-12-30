@@ -71,8 +71,24 @@ async fn spawn_upstream(alpn: &'static [u8], marker: &'static str) -> (u16, Stri
             let acceptor = acceptor.clone();
             tokio::spawn(async move {
                 let tls = acceptor.accept(stream).await.unwrap();
-                let service = service_fn(move |_req| async move {
-                    Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(marker))))
+                let expected_host = format!("localhost:{port}");
+                let service = service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let valid_target = req
+                        .uri()
+                        .path_and_query()
+                        .is_some_and(|target| target.as_str() == "/hello?via=proxy");
+                    let valid_http1 = req.uri().authority().is_none()
+                        && req
+                            .headers()
+                            .get(http::header::HOST)
+                            .is_some_and(|host| host == expected_host.as_str());
+                    async move {
+                        let mut res = Response::new(Full::new(Bytes::from(marker)));
+                        if !valid_target || (alpn != b"h2" && !valid_http1) {
+                            *res.status_mut() = http::StatusCode::BAD_REQUEST;
+                        }
+                        Ok::<_, Infallible>(res)
+                    }
                 });
                 let io = TokioIo::new(tls);
                 let served = if alpn == b"h2" {
@@ -186,7 +202,7 @@ async fn h2_request_via_proxy(
     tokio::spawn(async move {
         let _ = conn.await;
     });
-    let req = Request::get(format!("https://{target}/hello"))
+    let req = Request::get(format!("https://{target}/hello?via=proxy"))
         .body(Full::new(Bytes::new()))
         .unwrap();
     let res = sender.send_request(req).await.unwrap();

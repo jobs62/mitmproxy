@@ -73,6 +73,12 @@ docker run -p 3000:3000 -v $PWD/data:/data mitmproxy:latest
 The container listens on `0.0.0.0` if you set `listen: 0.0.0.0:3000` in `/data/config.yaml`;
 CA files and config live in the `/data` volume.
 
+## Kubernetes
+
+Deploy the proxy with the [Kubernetes manifests](examples/kubernetes) and a
+dedicated interception CA. See the [Kubernetes guide](docs/kubernetes.md) for
+cluster setup, client trust, and the end-to-end test.
+
 ## How interception works
 
 1. Client sends `CONNECT host:443`; the proxy answers `200 OK`.
