@@ -1,0 +1,308 @@
+//! Proxy core: plain-HTTP forwarding and CONNECT-based TLS interception.
+
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use http::header::HOST;
+use http::{Method, Request, Response, StatusCode, Uri};
+use http_body_util::{BodyExt, Empty};
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper::upgrade::Upgraded;
+use hyper_util::rt::TokioIo;
+use rustls::ClientConfig;
+use tokio::net::TcpStream;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+use crate::ca::Ca;
+use crate::policy::{BoxedBody, Engine};
+
+#[derive(Clone)]
+pub struct Proxy {
+    ca: Ca,
+    engine: Arc<Engine>,
+    upstream_tls: Arc<ClientConfig>,
+}
+
+fn empty() -> BoxedBody {
+    Empty::<Bytes>::new()
+        .map_err(|never| match never {})
+        .boxed()
+}
+
+fn error_response(status: StatusCode, msg: &str) -> Response<BoxedBody> {
+    let mut res = Response::new(empty());
+    *res.status_mut() = status;
+    res.headers_mut().insert(
+        http::header::CONTENT_LENGTH,
+        http::HeaderValue::from_static("0"),
+    );
+    tracing::debug!(%status, msg, "proxy response");
+    res
+}
+
+/// Split an authority `host[:port]`, applying `default_port`.
+fn host_port(authority: &str, default_port: u16) -> (String, u16) {
+    match authority.rsplit_once(':') {
+        Some((h, p)) if !h.contains(']') || h.starts_with('[') => match p.parse::<u16>() {
+            Ok(port) => (h.trim_matches(['[', ']']).to_string(), port),
+            Err(_) => (authority.to_string(), default_port),
+        },
+        _ => (authority.to_string(), default_port),
+    }
+}
+
+impl Proxy {
+    /// Root store + client config for upstream TLS verification.
+    pub fn upstream_tls_config() -> ClientConfig {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        ClientConfig::builder_with_provider(rustls::crypto::aws_lc_rs::default_provider().into())
+            .with_safe_default_protocol_versions()
+            .expect("TLS versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth()
+    }
+
+    pub fn new(ca: Ca, engine: Engine, upstream_tls: Arc<ClientConfig>) -> Self {
+        Self {
+            ca,
+            engine: Arc::new(engine),
+            upstream_tls,
+        }
+    }
+
+    /// Entry point: service for client-facing connections (plain HTTP on the
+    /// proxy listener; CONNECT requests trigger interception).
+    pub async fn serve(
+        &self,
+        req: Request<Incoming>,
+        client_addr: SocketAddr,
+    ) -> Result<Response<BoxedBody>, Infallible> {
+        if req.method() == Method::CONNECT {
+            return self.handle_connect(req, client_addr).await;
+        }
+        // Plain HTTP forward proxy: absolute-form URI.
+        let host = match req.uri().host() {
+            Some(h) => h.to_string(),
+            None => return Ok(error_response(StatusCode::BAD_REQUEST, "no host in URI")),
+        };
+        let port = req.uri().port_u16().unwrap_or(80);
+        let (parts, body) = req.into_parts();
+        let res = self
+            .forward(Request::from_parts(parts, body.boxed()), host, port, false)
+            .await;
+        Ok(res)
+    }
+
+    async fn handle_connect(
+        &self,
+        req: Request<Incoming>,
+        client_addr: SocketAddr,
+    ) -> Result<Response<BoxedBody>, Infallible> {
+        let authority = match req.uri().authority() {
+            Some(a) => a.to_string(),
+            None => {
+                return Ok(error_response(
+                    StatusCode::BAD_REQUEST,
+                    "CONNECT needs authority",
+                ))
+            }
+        };
+        let (host, port) = host_port(&authority, 443);
+        if self.engine.blocks_connect(&host) {
+            tracing::info!(%host, "CONNECT blocked by policy");
+            return Ok(error_response(StatusCode::FORBIDDEN, "blocked"));
+        }
+        tracing::info!(%host, port, %client_addr, "CONNECT intercepted");
+
+        let proxy = self.clone();
+        tokio::spawn(async move {
+            match hyper::upgrade::on(req).await {
+                Ok(upgraded) => {
+                    if let Err(e) = proxy.serve_tls(upgraded, host, port).await {
+                        tracing::error!(error = %e, "TLS interception failed");
+                    }
+                }
+                Err(e) => tracing::error!(error = %e, "upgrade failed"),
+            }
+        });
+        Ok(Response::new(empty()))
+    }
+
+    /// After a CONNECT: accept TLS with a forged cert, then serve the inner
+    /// HTTP connection request-by-request.
+    async fn serve_tls(
+        &self,
+        upgraded: Upgraded,
+        host: String,
+        port: u16,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let certified_key = self.ca.certified_key(&host);
+
+        struct Resolver(Arc<rustls::sign::CertifiedKey>);
+        impl std::fmt::Debug for Resolver {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("Resolver")
+            }
+        }
+        impl rustls::server::ResolvesServerCert for Resolver {
+            fn resolve(
+                &self,
+                _: rustls::server::ClientHello<'_>,
+            ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+                Some(self.0.clone())
+            }
+        }
+
+        let mut server_config = rustls::ServerConfig::builder_with_provider(
+            rustls::crypto::aws_lc_rs::default_provider().into(),
+        )
+        .with_safe_default_protocol_versions()
+        .expect("TLS versions")
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(Resolver(certified_key)));
+        server_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let tls = TlsAcceptor::from(Arc::new(server_config))
+            .accept(TokioIo::new(upgraded))
+            .await?;
+
+        let proxy = self.clone();
+        let authority = if port == 443 {
+            host.clone()
+        } else {
+            format!("{host}:{port}")
+        };
+        hyper::server::conn::http1::Builder::new()
+            .preserve_header_case(true)
+            .title_case_headers(true)
+            .serve_connection(
+                TokioIo::new(tls),
+                service_fn(move |req| {
+                    let proxy = proxy.clone();
+                    let authority = authority.clone();
+                    let host = host.clone();
+                    async move {
+                        let res = proxy.forward_intercepted(req, host, port, authority).await;
+                        Ok::<_, Infallible>(res)
+                    }
+                }),
+            )
+            .with_upgrades()
+            .await?;
+        Ok(())
+    }
+
+    /// Inner (decrypted) request: rewrite to full form and forward upstream.
+    async fn forward_intercepted(
+        &self,
+        req: Request<Incoming>,
+        host: String,
+        port: u16,
+        authority: String,
+    ) -> Response<BoxedBody> {
+        let (mut parts, body) = req.into_parts();
+        let path = parts
+            .uri
+            .path_and_query()
+            .map(|pq| pq.as_str().to_string())
+            .unwrap_or_else(|| "/".to_string());
+        parts.uri = format!("https://{authority}{path}")
+            .parse::<Uri>()
+            .expect("rebuilt uri");
+        self.forward(Request::from_parts(parts, body.boxed()), host, port, true)
+            .await
+    }
+
+    /// Send a request to the origin over a fresh connection and relay the
+    /// response. Rules (block, inject) are applied here.
+    async fn forward(
+        &self,
+        mut req: Request<BoxedBody>,
+        host: String,
+        port: u16,
+        tls: bool,
+    ) -> Response<BoxedBody> {
+        if let Err(status) = self.engine.process(&mut req, &host).await {
+            return error_response(status, "policy");
+        }
+        // Proxy and hop-by-hop headers must not leak upstream.
+        for h in [
+            http::header::PROXY_AUTHORIZATION,
+            http::header::PROXY_AUTHENTICATE,
+            http::header::CONNECTION,
+            http::header::HeaderName::from_static("proxy-connection"),
+        ] {
+            req.headers_mut().remove(h);
+        }
+        if let Some(v) = req.headers_mut().remove(HOST) {
+            // Keep Host aligned with the target authority.
+            req.headers_mut().insert(HOST, v);
+        }
+
+        tracing::info!(%host, port, method = %req.method(), uri = %req.uri(), "forwarding");
+
+        let addr = format!("{host}:{port}");
+        let stream = match TcpStream::connect(&addr).await {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::error!(%addr, error = %e, "upstream connect failed");
+                return error_response(StatusCode::BAD_GATEWAY, "connect failed");
+            }
+        };
+
+        let res = if tls {
+            let server_name = match rustls::pki_types::ServerName::try_from(host.clone()) {
+                Ok(n) => n.to_owned(),
+                Err(_) => return error_response(StatusCode::BAD_REQUEST, "bad server name"),
+            };
+            let connector = TlsConnector::from(self.upstream_tls.clone());
+            let tls_stream = match connector.connect(server_name, stream).await {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::error!(%host, error = %e, "upstream TLS failed");
+                    return error_response(StatusCode::BAD_GATEWAY, "upstream TLS failed");
+                }
+            };
+            let (mut sender, conn) =
+                match hyper::client::conn::http1::handshake(TokioIo::new(tls_stream)).await {
+                    Ok(x) => x,
+                    Err(e) => {
+                        tracing::error!(%host, error = %e, "upstream handshake failed");
+                        return error_response(StatusCode::BAD_GATEWAY, "handshake failed");
+                    }
+                };
+            tokio::spawn(async move {
+                if let Err(e) = conn.await {
+                    tracing::debug!(error = %e, "upstream conn closed");
+                }
+            });
+            sender.send_request(req).await
+        } else {
+            let (mut sender, conn) =
+                match hyper::client::conn::http1::handshake(TokioIo::new(stream)).await {
+                    Ok(x) => x,
+                    Err(e) => {
+                        tracing::error!(%host, error = %e, "upstream handshake failed");
+                        return error_response(StatusCode::BAD_GATEWAY, "handshake failed");
+                    }
+                };
+            tokio::spawn(async move {
+                if let Err(e) = conn.await {
+                    tracing::debug!(error = %e, "upstream conn closed");
+                }
+            });
+            sender.send_request(req).await
+        };
+
+        match res {
+            Ok(r) => r.map(|b| b.boxed()),
+            Err(e) => {
+                tracing::error!(%host, error = %e, "upstream request failed");
+                error_response(StatusCode::BAD_GATEWAY, "request failed")
+            }
+        }
+    }
+}
