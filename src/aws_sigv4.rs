@@ -5,8 +5,11 @@ use aws_lc_rs::hmac;
 use bytes::Bytes;
 use http::HeaderValue;
 use http_body_util::{BodyExt, Full};
+use std::sync::Arc;
 use time::macros::format_description;
 use time::OffsetDateTime;
+
+use crate::vault::{ValueSource, VaultClients, VaultLocation};
 
 use crate::policy::BoxedBody;
 
@@ -33,6 +36,164 @@ pub struct AwsSigner {
     pub session_token: Option<String>,
 }
 
+pub enum AwsCredentialsSource {
+    Fields {
+        access_key: ValueSource<String>,
+        secret_key: ValueSource<String>,
+        session_token: Option<ValueSource<String>>,
+    },
+    Vault(VaultLocation),
+}
+
+pub enum AwsSignerProvider {
+    Static(AwsSigner),
+    Dynamic {
+        credentials: AwsCredentialsSource,
+        region: ValueSource<String>,
+        service: ValueSource<String>,
+        vaults: Arc<VaultClients>,
+    },
+}
+
+impl AwsSignerProvider {
+    pub fn new(
+        credentials: AwsCredentialsSource,
+        region: ValueSource<String>,
+        service: ValueSource<String>,
+        vaults: Arc<VaultClients>,
+    ) -> Self {
+        match (credentials, region, service) {
+            (
+                AwsCredentialsSource::Fields {
+                    access_key: ValueSource::Literal(access_key),
+                    secret_key: ValueSource::Literal(secret_key),
+                    session_token: None,
+                },
+                ValueSource::Literal(region),
+                ValueSource::Literal(service),
+            ) => Self::Static(AwsSigner {
+                access_key,
+                secret_key,
+                session_token: None,
+                region,
+                service,
+            }),
+            (
+                AwsCredentialsSource::Fields {
+                    access_key: ValueSource::Literal(access_key),
+                    secret_key: ValueSource::Literal(secret_key),
+                    session_token: Some(ValueSource::Literal(session_token)),
+                },
+                ValueSource::Literal(region),
+                ValueSource::Literal(service),
+            ) => Self::Static(AwsSigner {
+                access_key,
+                secret_key,
+                session_token: Some(session_token),
+                region,
+                service,
+            }),
+            (credentials, region, service) => Self::Dynamic {
+                credentials,
+                region,
+                service,
+                vaults,
+            },
+        }
+    }
+
+    pub async fn sign(&self, req: &mut http::Request<BoxedBody>) -> Result<(), String> {
+        match self {
+            Self::Static(signer) => signer.sign(req).await,
+            Self::Dynamic {
+                credentials,
+                region,
+                service,
+                vaults,
+            } => {
+                // Read the potentially slow request body and resolve non-credential
+                // fields before acquiring short-lived signing credentials.
+                let payload_hash = hash_body(req).await?;
+                let region = region.resolve_checked(vaults).await?;
+                let service = service.resolve_checked(vaults).await?;
+                let mut validity = [None, None, None];
+                let (access_key, secret_key, session_token) = match credentials {
+                    AwsCredentialsSource::Fields {
+                        access_key,
+                        secret_key,
+                        session_token,
+                    } => {
+                        let access = access_key.resolve_checked(vaults).await?;
+                        let secret = secret_key.resolve_checked(vaults).await?;
+                        let token = match session_token {
+                            Some(token) => {
+                                let token = token.resolve_checked(vaults).await?;
+                                validity[2] = Some(token.validity);
+                                Some(token.value)
+                            }
+                            None => None,
+                        };
+                        validity[0] = Some(access.validity);
+                        validity[1] = Some(secret.validity);
+                        (access.value, secret.value, token)
+                    }
+                    AwsCredentialsSource::Vault(location) => {
+                        let bundle = vaults.get_checked(location).await?;
+                        let data = &bundle.value;
+                        let required = |key: &str| {
+                            data.get(key)
+                                .and_then(|v| v.as_str())
+                                .map(str::to_owned)
+                                .ok_or_else(|| {
+                                    format!("Vault credential bundle missing string field {key}")
+                                })
+                        };
+                        let token = match (data.get("session_token"), data.get("security_token")) {
+                            (Some(_), Some(_)) => return Err("Vault credential bundle contains both session_token and security_token".into()),
+                            (Some(value), None) | (None, Some(value)) if !value.is_null() => Some(value.as_str().ok_or("Vault credential bundle token must be a string")?.to_owned()),
+                            _ => None,
+                        };
+                        let result = (required("access_key")?, required("secret_key")?, token);
+                        validity[0] = Some(bundle.validity);
+                        result
+                    }
+                };
+                if !region.validity.valid()
+                    || !service.validity.valid()
+                    || validity.iter().flatten().any(|validity| !validity.valid())
+                {
+                    return Err("Vault credentials expired during resolution".into());
+                }
+                AwsSigner {
+                    access_key,
+                    secret_key,
+                    session_token,
+                    region: region.value,
+                    service: service.value,
+                }
+                .sign_prepared(req, OffsetDateTime::now_utc(), payload_hash)
+            }
+        }
+    }
+}
+
+async fn hash_body(req: &mut http::Request<BoxedBody>) -> Result<String, String> {
+    let body = std::mem::replace(
+        req.body_mut(),
+        Full::new(Bytes::new())
+            .map_err(|never| match never {})
+            .boxed(),
+    );
+    let payload = body
+        .collect()
+        .await
+        .map_err(|e| format!("reading body: {e}"))?
+        .to_bytes();
+    let hash = sha256_hex(&payload);
+    *req.body_mut() = Full::new(payload).map_err(|never| match never {}).boxed();
+    Ok(hash)
+}
+
 impl AwsSigner {
     /// Sign `req` in place: buffers the body to hash it, then sets
     /// `x-amz-date`, `x-amz-content-sha256`, optional session token and
@@ -47,22 +208,16 @@ impl AwsSigner {
         req: &mut http::Request<BoxedBody>,
         now: OffsetDateTime,
     ) -> Result<(), String> {
-        // Buffer the body; SigV4 needs its hash. Intercepted API calls are
-        // small, so this is acceptable — note it in docs if that changes.
-        let body = std::mem::replace(
-            req.body_mut(),
-            Full::new(Bytes::new())
-                .map_err(|never| match never {})
-                .boxed(),
-        );
-        let payload = body
-            .collect()
-            .await
-            .map_err(|e| format!("reading body: {e}"))?
-            .to_bytes();
-        let payload_hash = sha256_hex(&payload);
-        *req.body_mut() = Full::new(payload).map_err(|never| match never {}).boxed();
+        let payload_hash = hash_body(req).await?;
+        self.sign_prepared(req, now, payload_hash)
+    }
 
+    fn sign_prepared(
+        &self,
+        req: &mut http::Request<BoxedBody>,
+        now: OffsetDateTime,
+        payload_hash: String,
+    ) -> Result<(), String> {
         let amz_date = now
             .format(&format_description!(
                 "[year][month][day]T[hour][minute][second]Z"
@@ -157,6 +312,8 @@ impl AwsSigner {
                 "x-amz-security-token",
                 HeaderValue::from_str(t).map_err(|e| e.to_string())?,
             );
+        } else {
+            headers.remove("x-amz-security-token");
         }
         headers.insert(
             http::header::AUTHORIZATION,

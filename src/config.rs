@@ -8,9 +8,10 @@ use std::sync::Arc;
 use http::header::HeaderName;
 use serde::Deserialize;
 
-use crate::aws_sigv4::AwsSigner;
+use crate::aws_sigv4::{AwsCredentialsSource, AwsSignerProvider};
 use crate::github_app::GithubApp;
 use crate::policy::{Action, Engine, Fallback, Matcher, Policy, ValueTemplate};
+use crate::vault::{ValueSource, VaultClients, VaultConfig, VaultLocation, VaultReference};
 
 #[derive(Debug, Deserialize)]
 #[serde(default)]
@@ -36,25 +37,27 @@ pub struct Config {
 pub struct HelpersConfig {
     pub github_apps: HashMap<String, GithubAppConfig>,
     pub aws_sigv4: HashMap<String, AwsConfig>,
+    pub vault: HashMap<String, VaultConfig>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct GithubAppConfig {
-    pub app_id: u64,
-    pub installation_id: u64,
+    pub app_id: ValueSource<u64>,
+    pub installation_id: ValueSource<u64>,
     /// PKCS#8 PEM file, relative to the config file.
     pub private_key_file: Option<PathBuf>,
     /// Inline PKCS#8 PEM (alternative to `private_key_file`).
-    pub private_key: Option<String>,
+    pub private_key: Option<ValueSource<String>>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct AwsConfig {
-    pub access_key: String,
-    pub secret_key: String,
-    pub region: String,
-    pub service: String,
-    pub session_token: Option<String>,
+    pub access_key: Option<ValueSource<String>>,
+    pub secret_key: Option<ValueSource<String>>,
+    pub credentials: Option<VaultLocation>,
+    pub region: ValueSource<String>,
+    pub service: ValueSource<String>,
+    pub session_token: Option<ValueSource<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -75,9 +78,32 @@ pub struct MatchConfig {
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 pub enum ActionConfig {
-    Block { block: bool },
-    Modify { modify: HashMap<String, String> },
-    Sign { aws_sigv4: String },
+    Block {
+        block: bool,
+    },
+    Modify {
+        modify: HashMap<String, HeaderValueConfig>,
+    },
+    Sign {
+        aws_sigv4: String,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum HeaderValueConfig {
+    Template(String),
+    Vault(VaultHeaderConfig),
+}
+
+#[derive(Debug, Deserialize)]
+pub struct VaultHeaderConfig {
+    #[serde(flatten)]
+    pub source: VaultReference,
+    #[serde(default)]
+    pub prefix: String,
+    #[serde(default)]
+    pub suffix: String,
 }
 
 impl Default for Config {
@@ -138,9 +164,15 @@ impl Config {
             },
             ..Engine::default()
         };
+        let vaults = Arc::new(VaultClients::new(
+            &self.helpers.vault,
+            config_dir,
+            upstream_tls.clone(),
+        )?);
+        engine.vaults = Some(vaults.clone());
 
         for (name, ghc) in &self.helpers.github_apps {
-            let pem = match (&ghc.private_key, &ghc.private_key_file) {
+            let key = match (&ghc.private_key, &ghc.private_key_file) {
                 (Some(inline), _) => inline.clone(),
                 (None, Some(file)) => {
                     let path = if file.is_absolute() {
@@ -148,9 +180,9 @@ impl Config {
                     } else {
                         config_dir.join(file)
                     };
-                    std::fs::read_to_string(&path).map_err(|e| {
+                    ValueSource::Literal(std::fs::read_to_string(&path).map_err(|e| {
                         invalid(format!("github_app {name:?}: {}: {e}", path.display()))
-                    })?
+                    })?)
                 }
                 (None, None) => {
                     return Err(invalid(format!(
@@ -158,20 +190,59 @@ impl Config {
                     )))
                 }
             };
-            let app = GithubApp::new(ghc.app_id, ghc.installation_id, &pem, upstream_tls.clone())
-                .map_err(|e| invalid(format!("github_app {name:?}: {e}")))?;
+            ghc.app_id.validate(&vaults)?;
+            ghc.installation_id.validate(&vaults)?;
+            key.validate(&vaults)?;
+            let app = match (&ghc.app_id, &ghc.installation_id, &key) {
+                (
+                    ValueSource::Literal(app_id),
+                    ValueSource::Literal(installation_id),
+                    ValueSource::Literal(pem),
+                ) => GithubApp::new(*app_id, *installation_id, pem, upstream_tls.clone())
+                    .map_err(|e| invalid(format!("github_app {name:?}: {e}")))?,
+                _ => GithubApp::new_dynamic(
+                    ghc.app_id.clone(),
+                    ghc.installation_id.clone(),
+                    key,
+                    vaults.clone(),
+                    upstream_tls.clone(),
+                ),
+            };
             engine.github.insert(name.clone(), app);
         }
         for (name, awsc) in &self.helpers.aws_sigv4 {
+            awsc.region.validate(&vaults)?;
+            awsc.service.validate(&vaults)?;
+            let credentials = match (&awsc.credentials, &awsc.access_key, &awsc.secret_key, &awsc.session_token) {
+                (Some(location), None, None, None) => {
+                    vaults.validate_location(location)?;
+                    AwsCredentialsSource::Vault(location.clone())
+                }
+                (Some(_), _, _, _) => return Err(invalid(format!(
+                    "aws_sigv4 {name:?}: credentials cannot be combined with access_key, secret_key, or session_token"
+                ))),
+                (None, Some(access_key), Some(secret_key), session_token) => {
+                    access_key.validate(&vaults)?;
+                    secret_key.validate(&vaults)?;
+                    if let Some(token) = session_token { token.validate(&vaults)?; }
+                    AwsCredentialsSource::Fields {
+                        access_key: access_key.clone(),
+                        secret_key: secret_key.clone(),
+                        session_token: session_token.clone(),
+                    }
+                }
+                _ => return Err(invalid(format!(
+                    "aws_sigv4 {name:?}: needs access_key and secret_key, or credentials"
+                ))),
+            };
             engine.aws.insert(
                 name.clone(),
-                AwsSigner {
-                    access_key: awsc.access_key.clone(),
-                    secret_key: awsc.secret_key.clone(),
-                    region: awsc.region.clone(),
-                    service: awsc.service.clone(),
-                    session_token: awsc.session_token.clone(),
-                },
+                AwsSignerProvider::new(
+                    credentials,
+                    awsc.region.clone(),
+                    awsc.service.clone(),
+                    vaults.clone(),
+                ),
             );
         }
 
@@ -202,9 +273,23 @@ impl Config {
                                 HeaderName::from_str(k).map_err(|e| {
                                     invalid(format!("policy #{i} header {k:?}: {e}"))
                                 })?,
-                                ValueTemplate::parse(v).map_err(|e| {
-                                    invalid(format!("policy #{i} header {k:?}: {e}"))
-                                })?,
+                                match v {
+                                    HeaderValueConfig::Template(value) => {
+                                        ValueTemplate::parse(value).map_err(|e| {
+                                            invalid(format!("policy #{i} header {k:?}: {e}"))
+                                        })?
+                                    }
+                                    HeaderValueConfig::Vault(value) => {
+                                        vaults.validate_reference(&value.source)?;
+                                        ValueTemplate::VaultSecret {
+                                            source: ValueSource::Vault(Box::new(
+                                                value.source.clone(),
+                                            )),
+                                            prefix: value.prefix.clone(),
+                                            suffix: value.suffix.clone(),
+                                        }
+                                    }
+                                },
                             ))
                         })
                         .collect::<std::io::Result<Vec<_>>>()?,

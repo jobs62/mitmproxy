@@ -14,6 +14,7 @@ tokens and AWS Signature Version 4.
 - Header value templates: `Bearer ${github_app:myapp}`
 - **GitHub App helper**: forges the app JWT (RS256), fetches the installation access token, caches it until expiry
 - **AWS SigV4 helper**: signs requests in place, no AWS SDK (aws-lc-rs HMAC/SHA256)
+- **Vault/OpenBao helper**: supplies rotating credentials to AWS and GitHub helpers
 - Persistent CA (`ca.pem` / `ca-key.pem`), YAML configuration
 - Docker image via Nix flake
 
@@ -62,7 +63,8 @@ policies:
 ```
 
 Full schema and examples: [docs/configuration.md](docs/configuration.md),
-[docs/github-app.md](docs/github-app.md), [docs/aws-sigv4.md](docs/aws-sigv4.md).
+[docs/github-app.md](docs/github-app.md), [docs/aws-sigv4.md](docs/aws-sigv4.md),
+and [docs/vault.md](docs/vault.md).
 
 ## Docker
 
