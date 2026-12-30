@@ -282,7 +282,9 @@ impl Config {
                                     HeaderValueConfig::Vault(value) => {
                                         vaults.validate_reference(&value.source)?;
                                         ValueTemplate::VaultSecret {
-                                            source: ValueSource::Vault(value.source.clone()),
+                                            source: ValueSource::Vault(Box::new(
+                                                value.source.clone(),
+                                            )),
                                             prefix: value.prefix.clone(),
                                             suffix: value.suffix.clone(),
                                         }

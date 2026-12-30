@@ -72,7 +72,7 @@ pub struct VaultReference {
 #[serde(untagged)]
 pub enum ValueSource<T> {
     Literal(T),
-    Vault(VaultReference),
+    Vault(Box<VaultReference>),
 }
 
 pub struct SecretValidity(Option<Arc<Secret>>);
