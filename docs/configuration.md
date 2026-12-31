@@ -3,13 +3,15 @@
 The proxy reads one YAML file (default `config.yaml`, or the path passed as first
 argument). If the file does not exist, a commented example is written and defaults
 are used. Relative `ca_cert` / `ca_key` / `private_key_file` paths resolve against
-the config file's directory.
+the config file's directory. The CA certificate and key are generated only when
+both files are absent; a partial or mismatched pair fails startup to avoid silent
+CA rotation.
 
 ## Top-level schema
 
 ```yaml
 listen: 127.0.0.1:3000     # proxy listen address
-ca_cert: ca.pem            # CA certificate (generated + persisted if missing)
+ca_cert: ca.pem            # generated with key when both are absent
 ca_key: ca-key.pem         # CA private key, written chmod 0600
 fallback: block            # block (default) | passthrough
 

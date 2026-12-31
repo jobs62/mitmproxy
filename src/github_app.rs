@@ -3,13 +3,13 @@
 
 use std::future::Future;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{RsaKeyPair, RSA_PKCS1_SHA256};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use http::{Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
@@ -21,6 +21,9 @@ use tokio::sync::Mutex;
 use tokio_rustls::TlsConnector;
 
 use crate::vault::{ValueSource, VaultClients};
+
+const TOKEN_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_TOKEN_RESPONSE_BYTES: usize = 1024 * 1024;
 
 fn now_unix() -> i64 {
     SystemTime::now()
@@ -274,7 +277,10 @@ impl GithubApp {
         let credentials = state.credentials.as_ref().unwrap();
         let jwt = self.jwt(credentials)?;
         let installation_id = credentials.installation_id;
-        let fetched = fetch(jwt, installation_id).await?;
+        let fetched =
+            tokio::time::timeout(TOKEN_REQUEST_TIMEOUT, fetch(jwt, installation_id))
+                .await
+                .map_err(|_| "GitHub token request timed out".to_string())??;
         if validity.iter().flatten().any(|validity| !validity.valid()) {
             state.credentials = None;
             return Err("Vault credentials expired during token retrieval".into());
@@ -314,9 +320,9 @@ impl GithubApp {
         let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
             .await
             .map_err(|e| e.to_string())?;
-        tokio::spawn(async move {
+        let _task = ConnectionTask(tokio::spawn(async move {
             let _ = conn.await;
-        });
+        }));
 
         let req = Request::post(format!(
             "https://api.github.com/app/installations/{}/access_tokens",
@@ -334,14 +340,19 @@ impl GithubApp {
         if status != StatusCode::CREATED {
             return Err(format!("installation token request failed: {status}"));
         }
-        let body = res
-            .into_body()
-            .collect()
-            .await
-            .map_err(|e| e.to_string())?
-            .to_bytes();
+        let mut body = res.into_body();
+        let mut bytes = BytesMut::new();
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|e| e.to_string())?;
+            if let Some(data) = frame.data_ref() {
+                if data.len() > MAX_TOKEN_RESPONSE_BYTES - bytes.len() {
+                    return Err("GitHub token response exceeds size limit".to_string());
+                }
+                bytes.extend_from_slice(data);
+            }
+        }
         let parsed: TokenResponse =
-            serde_json::from_slice(&body).map_err(|e| format!("bad token response: {e}"))?;
+            serde_json::from_slice(&bytes).map_err(|e| format!("bad token response: {e}"))?;
         let expires_at_unix = OffsetDateTime::parse(&parsed.expires_at, &Rfc3339)
             .map_err(|_| "bad token expiry".to_string())?
             .unix_timestamp();
@@ -349,6 +360,14 @@ impl GithubApp {
             token: parsed.token,
             expires_at_unix,
         })
+    }
+}
+
+struct ConnectionTask(tokio::task::JoinHandle<()>);
+
+impl Drop for ConnectionTask {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 

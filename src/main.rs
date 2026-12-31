@@ -34,7 +34,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .unwrap_or_else(|| PathBuf::from("config.yaml"));
     let (config, config_dir) = Config::load(&config_path)?;
 
-    let ca = Ca::load_or_generate(&config.ca_cert, &config.ca_key)?;
+    let ca_cert = if config.ca_cert.is_absolute() {
+        config.ca_cert.clone()
+    } else {
+        config_dir.join(&config.ca_cert)
+    };
+    let ca_key = if config.ca_key.is_absolute() {
+        config.ca_key.clone()
+    } else {
+        config_dir.join(&config.ca_key)
+    };
+    let ca = Ca::load_or_generate(&ca_cert, &ca_key)?;
 
     let upstream_ca = config.upstream_ca.as_deref().map(|p| {
         if p.is_absolute() {
