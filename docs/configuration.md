@@ -99,12 +99,6 @@ use a direct [Vault header reference](vault.md#inject-a-secret-into-a-header)
 instead. A GitHub helper referenced inside one of these auth objects is not
 validated at startup on this branch; an unknown name causes the request to fail.
 
-**Known issue on this branch:** a scalar matcher other than `"*"` currently
-matches any single header value, regardless of the configured string. Do not
-rely on scalar matching to distinguish credentials. Use a structured Basic or
-Bearer matcher when applicable. This does not turn the proxy into an
-authentication or egress boundary.
-
 Policy headers and AWS and GitHub helper fields can also reference Vault/OpenBao
 secrets; see [Vault and OpenBao](vault.md). Existing literal fields remain supported.
 

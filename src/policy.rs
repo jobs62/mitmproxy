@@ -63,7 +63,7 @@ impl Matcher {
                 match (values.next(), values.next()) {
                     (Some(v), None) => match expected {
                         HeaderMatcher::Any => true,
-                        HeaderMatcher::PefectMatch(v) => v.as_str() == v,
+                        HeaderMatcher::PefectMatch(e) => v.as_str() == e,
                         HeaderMatcher::BasicAuth { username, password } => {
                             let Some(encoded) = v
                                 .to_str()
