@@ -277,10 +277,9 @@ impl GithubApp {
         let credentials = state.credentials.as_ref().unwrap();
         let jwt = self.jwt(credentials)?;
         let installation_id = credentials.installation_id;
-        let fetched =
-            tokio::time::timeout(TOKEN_REQUEST_TIMEOUT, fetch(jwt, installation_id))
-                .await
-                .map_err(|_| "GitHub token request timed out".to_string())??;
+        let fetched = tokio::time::timeout(TOKEN_REQUEST_TIMEOUT, fetch(jwt, installation_id))
+            .await
+            .map_err(|_| "GitHub token request timed out".to_string())??;
         if validity.iter().flatten().any(|validity| !validity.valid()) {
             state.credentials = None;
             return Err("Vault credentials expired during token retrieval".into());
