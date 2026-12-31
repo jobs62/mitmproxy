@@ -31,10 +31,10 @@ policies:
   - match:
       host: api.github.com
       headers:
-        Authorization: "Bearer placeholder"
+        Authorization: {token: placeholder}
     action:
       modify:
-        Authorization: "Bearer ${github_app:ci}"
+        Authorization: {token: "${github_app:ci}"}
 ```
 
 ## Usage
@@ -47,9 +47,12 @@ curl -x http://127.0.0.1:3000 --cacert ca.pem \
   https://api.github.com/installation/repositories
 ```
 
-Only requests whose `Authorization` header matches exactly are rewritten.
-Other requests are blocked unless another policy permits them. The rule matches
-only the exact HTTPS host on port 443 by default, not its subdomains.
+Only requests with a single Bearer `Authorization` header whose token is
+`placeholder` are rewritten. Other requests are blocked unless another policy
+permits them or the fallback is `passthrough`. The rule matches only the exact
+HTTPS host on port 443 by default, not its subdomains. See the [header matcher
+reference](configuration.md#header-matching-and-authentication) for the scalar
+matcher issue on this branch.
 
 ## Notes
 

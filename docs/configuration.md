@@ -31,7 +31,7 @@ policies:
       methods: [GET]                  # optional exact method allowlist
       paths: [/installation/repositories] # optional exact encoded paths, no query
       headers:                        # optional; ALL must match
-        Authorization: "Bearer placeholder"   # exact value
+        Authorization: {token: placeholder}   # Bearer token
         X-Api-Version: "*"                    # "*" = header present, any value
     action:
       # exactly one of:
@@ -43,17 +43,67 @@ policies:
 
 - `match.host` may be omitted only for block rules. Block rules also match
   subdomains; modifying and signing rules match only the exact host and port.
-- Modifying and signing rules require HTTPS and `fallback: block`. This also
-  applies to literal header values, which may contain credentials. `passthrough`
-  is available only without modify/sign rules.
+- Modifying and signing rules require HTTPS, including when the replacement
+  values are literals. Either fallback is permitted: `block` rejects unmatched
+  requests, whereas `passthrough` forwards them unchanged. Prefer `block` when
+  unmatched requests should not reach their destination.
 - `methods` and `paths` restrict matching when present. Paths match the exact
   encoded request path, excluding the query; they do not constrain query values
   or request bodies. Empty lists impose no restriction.
 - Conditional policies are evaluated after the CONNECT tunnel is established;
   the first matching policy wins. Unmatched requests follow `fallback`.
-- A `modify` value may contain at most one `${github_app:NAME}` template,
-  surrounded by a literal prefix and suffix. Unknown helpers, invalid hosts and
-  attempts to modify Host or hop-by-hop headers fail at startup.
+- A string `modify` value may contain at most one `${github_app:NAME}` template,
+  surrounded by a literal prefix and suffix. Invalid hosts and attempts to
+  modify Host or hop-by-hop headers fail at startup. See the nested-template
+  validation caveat below.
+
+### Header matching and authentication
+
+Each configured header must occur exactly once in the request; missing or
+repeated values do not match. `"*"` matches any single value. Structured values
+match Basic credentials or a Bearer token without requiring the client to send
+the encoded header literally:
+
+```yaml
+policies:
+  - match:
+      host: basic.example.com
+      headers:
+        Authorization: {username: placeholder-user, password: placeholder-password}
+    action:
+      modify:
+        Authorization: {username: service-user, password: service-password}
+
+  - match:
+      host: api.github.com
+      headers:
+        Authorization: {token: placeholder}
+    action:
+      modify:
+        Authorization: {token: "${github_app:ci}"}
+```
+
+Basic matching decodes the credentials and compares the username and password
+literally. This implementation accepts the scheme spelled `Basic` or `basic`;
+the decoded credentials are split at the first colon. Bearer matching compares
+the token literally after trimming surrounding whitespace; the scheme is
+case-insensitive and the token must be nonempty. Match values are literals,
+not templates or Vault references. These examples use placeholders: protect
+any real credentials in the configuration file.
+
+The corresponding `modify` forms construct `Basic BASE64(username:password)`
+or `Bearer token`. The `username`, `password`, and `token` fields must each be
+strings: they can contain a `${github_app:NAME}` template, but cannot contain
+a nested Vault reference or another auth object. For a Vault-backed header,
+use a direct [Vault header reference](vault.md#inject-a-secret-into-a-header)
+instead. A GitHub helper referenced inside one of these auth objects is not
+validated at startup on this branch; an unknown name causes the request to fail.
+
+**Known issue on this branch:** a scalar matcher other than `"*"` currently
+matches any single header value, regardless of the configured string. Do not
+rely on scalar matching to distinguish credentials. Use a structured Basic or
+Bearer matcher when applicable. This does not turn the proxy into an
+authentication or egress boundary.
 
 Policy headers and AWS and GitHub helper fields can also reference Vault/OpenBao
 secrets; see [Vault and OpenBao](vault.md). Existing literal fields remain supported.
@@ -88,10 +138,10 @@ policies:
   - match:
       host: api.github.com
       headers:
-        Authorization: "Bearer placeholder"
+        Authorization: {token: placeholder}
     action:
       modify:
-        Authorization: "Bearer ${github_app:ci}"
+        Authorization: {token: "${github_app:ci}"}
 
   # Sign anything headed for the API Gateway stage.
   - match:

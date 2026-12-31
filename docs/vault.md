@@ -3,8 +3,9 @@
 The proxy reads secrets from Vault or OpenBao using a token stored in a local
 file. It supports KV v2 and generic read endpoints, including endpoints that
 issue dynamic credentials. The proxy does not renew leases; it fetches replacements.
-Modify and signing policies require `fallback: block` and match only their exact
-HTTPS host and port; configurations using `fallback: passthrough` must change.
+Modify and signing policies match only their exact HTTPS host and port. With
+`fallback: passthrough`, unmatched requests are forwarded unchanged; use
+`fallback: block` when unmatched traffic should be refused.
 
 ## Configuration
 
@@ -45,10 +46,10 @@ policies:
   - match:
       host: api.github.com
       headers:
-        Authorization: "Bearer placeholder"
+        Authorization: {token: placeholder}
     action:
       modify:
-        Authorization: "Bearer ${github_app:ci}"
+        Authorization: {token: "${github_app:ci}"}
   - match:
       host: abc123.execute-api.eu-west-1.amazonaws.com
     action:
