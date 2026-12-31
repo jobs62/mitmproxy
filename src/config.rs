@@ -104,6 +104,13 @@ pub enum ActionConfig {
 pub enum HeaderValueConfig {
     Template(String),
     Vault(VaultHeaderConfig),
+    AuthBasic {
+        username: Box<HeaderValueConfig>,
+        password: Box<HeaderValueConfig>,
+    },
+    AuthBearer {
+        token: Box<HeaderValueConfig>,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -360,6 +367,7 @@ impl Config {
                                     "policy #{i}: cannot modify hop-by-hop or Host header {k:?}"
                                 )));
                             }
+
                             let template = match v {
                                 HeaderValueConfig::Template(value) => ValueTemplate::parse(value)
                                     .map_err(|e| {
@@ -371,6 +379,43 @@ impl Config {
                                         source: ValueSource::Vault(Box::new(value.source.clone())),
                                         prefix: value.prefix.clone(),
                                         suffix: value.suffix.clone(),
+                                    }
+                                }
+                                HeaderValueConfig::AuthBasic { username, password } => {
+                                    match (username.as_ref(), password.as_ref()) {
+                                        (
+                                            HeaderValueConfig::Template(u),
+                                            HeaderValueConfig::Template(p),
+                                        ) => {
+                                            let uv = ValueTemplate::parse(u).map_err(|e| {
+                                                invalid(format!("policy #{i} header {k:?}: {e}"))
+                                            })?;
+                                            let pv = ValueTemplate::parse(p).map_err(|e| {
+                                                invalid(format!("policy #{i} header {k:?}: {e}"))
+                                            })?;
+
+                                            ValueTemplate::AuthBasic {
+                                                username: Box::new(uv),
+                                                password: Box::new(pv),
+                                            }
+                                        },
+                                        _ => return Err(invalid(format!(
+                                            "policy #{i} header {k:?}: AuthBasic requires both username and password to be templates"
+                                        )))
+                                    }
+                                }
+                                HeaderValueConfig::AuthBearer { token } => {
+                                    match token.as_ref() {
+                                            HeaderValueConfig::Template(u) => {
+                                            let tv = ValueTemplate::parse(u).map_err(|e| {
+                                                invalid(format!("policy #{i} header {k:?}: {e}"))
+                                            })?;
+
+                                            ValueTemplate::AuthBearer { token: Box::new(tv) }
+                                        },
+                                        _ => return Err(invalid(format!(
+                                            "policy #{i} header {k:?}: AuthBasic requires both username and password to be templates"
+                                        )))
                                     }
                                 }
                             };
