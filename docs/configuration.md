@@ -60,9 +60,9 @@ policies:
 ### Header matching and authentication
 
 Each configured header must occur exactly once in the request; missing or
-repeated values do not match. `"*"` matches any single value. Structured values
-match Basic credentials or a Bearer token without requiring the client to send
-the encoded header literally:
+repeated values do not match. A scalar string matches the exact header value;
+`"*"` matches any single value. Structured values match Basic credentials or a
+Bearer token without requiring the client to send the encoded header literally:
 
 ```yaml
 policies:

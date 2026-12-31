@@ -100,10 +100,6 @@ Unconditional host blocks are enforced at `CONNECT` time. The default fallback i
 `block`. With `passthrough`, unmatched traffic is forwarded without modification.
 Modify and signing rules still require HTTPS and an exact host and port.
 
-**Security warning:** on this branch, a scalar header matcher other than `"*"`
-matches any single value, not just the configured value. Use the structured
-Basic or Bearer matchers where applicable; see the [configuration reference](docs/configuration.md).
-
 The proxy is not an isolation or egress boundary. Any client that can reach it can
 use permitted operations. Protect its CA key and credentials, restrict access, use
 least-privilege short-lived credentials, and enforce network egress separately.

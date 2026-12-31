@@ -33,6 +33,169 @@ fn request() -> Request<BoxedBody> {
         .unwrap()
 }
 
+async fn assert_auth_cases(config: &str, cases: &[(&[&str], Option<&str>)]) {
+    let engine = engine(config, Path::new(".")).unwrap();
+    for (values, expected) in cases {
+        let mut req = request();
+        for value in *values {
+            req.headers_mut()
+                .append("authorization", value.parse().unwrap());
+        }
+        let result = engine.process(&mut req, "example.com", 443, true).await;
+        match expected {
+            Some(output) => {
+                assert_eq!(result, Ok(()), "input: {values:?}");
+                assert_eq!(req.headers()["authorization"], *output, "input: {values:?}");
+            }
+            None => {
+                assert_eq!(result, Err(StatusCode::FORBIDDEN), "input: {values:?}");
+                let actual: Vec<_> = req
+                    .headers()
+                    .get_all("authorization")
+                    .iter()
+                    .map(|value| value.to_str().unwrap())
+                    .collect();
+                assert_eq!(actual, *values, "input must not be rewritten");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn scalar_header_match_requires_exact_value_and_single_header() {
+    let config = r#"
+fallback: block
+policies:
+  - match: { host: example.com, headers: { Authorization: 'Bearer placeholder' } }
+    action: { modify: { Authorization: 'Bearer replacement' } }
+"#;
+    assert_auth_cases(
+        config,
+        &[
+            (&["Bearer placeholder"], Some("Bearer replacement")),
+            (&["Bearer wrong"], None),
+            (&["bearer placeholder"], None),
+            (&[], None),
+            (&["Bearer placeholder", "Bearer placeholder"], None),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn wildcard_header_match_requires_one_header() {
+    let config = r#"
+fallback: block
+policies:
+  - match: { host: example.com, headers: { Authorization: '*' } }
+    action: { modify: { Authorization: replacement } }
+"#;
+    assert_auth_cases(
+        config,
+        &[
+            (&["anything"], Some("replacement")),
+            (&[""], Some("replacement")),
+            (&[], None),
+            (&["a", "b"], None),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn basic_auth_match_and_rewrite_validate_credentials() {
+    let config = r#"
+fallback: block
+policies:
+  - match:
+      host: example.com
+      headers:
+        Authorization: { username: alice, password: placeholder }
+    action:
+      modify:
+        Authorization: { username: service, password: secret }
+"#;
+    assert_auth_cases(
+        config,
+        &[
+            (
+                &["Basic YWxpY2U6cGxhY2Vob2xkZXI="],
+                Some("Basic c2VydmljZTpzZWNyZXQ="),
+            ),
+            (
+                &["basic YWxpY2U6cGxhY2Vob2xkZXI="],
+                Some("Basic c2VydmljZTpzZWNyZXQ="),
+            ),
+            (&["Basic YWxpY2U6d3Jvbmc="], None),
+            (&["Basic Ym9iOnBsYWNlaG9sZGVy"], None),
+            (&["Basic YWxpY2U="], None),
+            (&["Basic !!!"], None),
+            (&["Bearer placeholder"], None),
+            (&[], None),
+            (
+                &[
+                    "Basic YWxpY2U6cGxhY2Vob2xkZXI=",
+                    "Basic YWxpY2U6cGxhY2Vob2xkZXI=",
+                ],
+                None,
+            ),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn bearer_auth_match_and_rewrite_validate_token() {
+    let config = r#"
+fallback: block
+policies:
+  - match:
+      host: example.com
+      headers:
+        Authorization: { token: placeholder }
+    action:
+      modify:
+        Authorization: { token: replacement }
+"#;
+    assert_auth_cases(
+        config,
+        &[
+            (&["Bearer placeholder"], Some("Bearer replacement")),
+            (&["bEaReR   placeholder  "], Some("Bearer replacement")),
+            (&["Bearer wrong"], None),
+            (&["Basic placeholder"], None),
+            (&["Bearer "], None),
+            (&[], None),
+            (&["Bearer placeholder", "Bearer placeholder"], None),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn unmatched_passthrough_keeps_header_but_matching_rule_rewrites_it() {
+    let config = r#"
+fallback: passthrough
+policies:
+  - match: { host: example.com, headers: { Authorization: { token: placeholder } } }
+    action: { modify: { Authorization: { token: replacement } } }
+"#;
+    let engine = engine(config, Path::new(".")).unwrap();
+    for (input, expected) in [
+        ("Bearer placeholder", "Bearer replacement"),
+        ("Bearer wrong", "Bearer wrong"),
+    ] {
+        let mut req = request();
+        req.headers_mut()
+            .insert("authorization", input.parse().unwrap());
+        assert_eq!(
+            engine.process(&mut req, "example.com", 443, true).await,
+            Ok(())
+        );
+        assert_eq!(req.headers()["authorization"], expected);
+    }
+}
+
 #[tokio::test]
 async fn existing_literal_configs_still_build_and_sign() {
     let config = r#"

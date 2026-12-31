@@ -51,8 +51,7 @@ Only requests with a single Bearer `Authorization` header whose token is
 `placeholder` are rewritten. Other requests are blocked unless another policy
 permits them or the fallback is `passthrough`. The rule matches only the exact
 HTTPS host on port 443 by default, not its subdomains. See the [header matcher
-reference](configuration.md#header-matching-and-authentication) for the scalar
-matcher issue on this branch.
+reference](configuration.md#header-matching-and-authentication) for details.
 
 ## Notes
 
