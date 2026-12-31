@@ -3,14 +3,14 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::aws_sigv4::AwsSignerProvider;
+use crate::github_app::GithubApp;
+use crate::vault::{ValueSource, VaultClients};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use bytes::Bytes;
 use http::header::HeaderName;
 use http::{HeaderValue, Method, Request, StatusCode};
 use http_body_util::combinators::BoxBody;
-
-use crate::aws_sigv4::AwsSignerProvider;
-use crate::github_app::GithubApp;
-use crate::vault::{ValueSource, VaultClients};
 
 pub type BoxedBody = BoxBody<Bytes, hyper::Error>;
 
@@ -20,10 +20,18 @@ pub struct Matcher {
     pub host: Option<String>,
     pub exact_host: bool,
     pub port: Option<u16>,
-    pub headers: Vec<(HeaderName, String)>,
+    pub headers: Vec<(HeaderName, HeaderMatcher)>,
     pub methods: Vec<Method>,
     /// Exact, encoded paths; the query string is not matched.
     pub paths: Vec<String>,
+}
+
+#[derive(Debug)]
+pub enum HeaderMatcher {
+    Any,
+    PefectMatch(String),
+    BasicAuth { username: String, password: String },
+    BearerAuth { token: String },
 }
 
 impl Matcher {
@@ -53,7 +61,49 @@ impl Matcher {
                 let values = req.headers().get_all(name);
                 let mut values = values.iter();
                 match (values.next(), values.next()) {
-                    (Some(v), None) => expected == "*" || v.to_str().is_ok_and(|s| s == expected),
+                    (Some(v), None) => match expected {
+                        HeaderMatcher::Any => true,
+                        HeaderMatcher::PefectMatch(v) => v.as_str() == v,
+                        HeaderMatcher::BasicAuth { username, password } => {
+                            let Some(encoded) = v
+                                .to_str()
+                                .unwrap_or_default()
+                                .strip_prefix("Basic ")
+                                .or_else(|| v.to_str().unwrap().strip_prefix("basic "))
+                            else {
+                                return false;
+                            };
+
+                            let decoded = STANDARD.decode(encoded.trim()).unwrap_or_default();
+                            let credentials = String::from_utf8(decoded).unwrap_or_default();
+
+                            let Some((u, p)) = credentials.split_once(':') else {
+                                return false; // Malformed credentials
+                            };
+
+                            username == u && password == p
+                        }
+                        HeaderMatcher::BearerAuth { token } => {
+                            let Some((scheme, t)) = v
+                                .to_str()
+                                .unwrap_or_default()
+                                .split_once(char::is_whitespace)
+                            else {
+                                return false;
+                            };
+
+                            if !scheme.eq_ignore_ascii_case("Bearer") {
+                                return false;
+                            }
+
+                            let t = t.trim();
+                            if t.is_empty() {
+                                return false;
+                            }
+
+                            t == token
+                        }
+                    },
                     _ => false,
                 }
             })

@@ -10,7 +10,7 @@ use serde::Deserialize;
 
 use crate::aws_sigv4::{AwsCredentialsSource, AwsSignerProvider};
 use crate::github_app::GithubApp;
-use crate::policy::{Action, Engine, Fallback, Matcher, Policy, ValueTemplate};
+use crate::policy::{Action, Engine, Fallback, HeaderMatcher, Matcher, Policy, ValueTemplate};
 use crate::vault::{ValueSource, VaultClients, VaultConfig, VaultLocation, VaultReference};
 
 #[derive(Debug, Deserialize)]
@@ -72,9 +72,17 @@ pub struct MatchConfig {
     /// Block rules match subdomains; modifying rules require an exact host.
     pub host: Option<String>,
     pub port: Option<u16>,
-    pub headers: HashMap<String, String>,
+    pub headers: HashMap<String, MatchHeaderConfig>,
     pub methods: Vec<String>,
     pub paths: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum MatchHeaderConfig {
+    String(String),
+    BasicAuth { username: String, password: String },
+    BearerAuth { token: String },
 }
 
 #[derive(Debug, Deserialize)]
@@ -293,7 +301,30 @@ impl Config {
                     .iter()
                     .map(|(k, v)| {
                         HeaderName::from_str(k)
-                            .map(|n| (n, v.clone()))
+                            .map(|n| {
+                                (
+                                    n,
+                                    match v {
+                                        MatchHeaderConfig::String(s) if s == "*" => {
+                                            HeaderMatcher::Any
+                                        }
+                                        MatchHeaderConfig::String(s) => {
+                                            HeaderMatcher::PefectMatch(s.clone())
+                                        }
+                                        MatchHeaderConfig::BasicAuth { username, password } => {
+                                            HeaderMatcher::BasicAuth {
+                                                username: username.clone(),
+                                                password: password.clone(),
+                                            }
+                                        }
+                                        MatchHeaderConfig::BearerAuth { token } => {
+                                            HeaderMatcher::BearerAuth {
+                                                token: token.clone(),
+                                            }
+                                        }
+                                    },
+                                )
+                            })
                             .map_err(|e| invalid(format!("policy #{i} match header {k:?}: {e}")))
                     })
                     .collect::<std::io::Result<Vec<_>>>()?,
