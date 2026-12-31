@@ -7,6 +7,7 @@ use rcgen::{
     BasicConstraints, Certificate, CertificateParams, DnType, IsCa, KeyPair, KeyUsagePurpose,
     PKCS_ECDSA_P256_SHA256,
 };
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
 #[derive(Clone)]
@@ -53,34 +54,54 @@ impl Ca {
         cert_path: &std::path::Path,
         key_path: &std::path::Path,
     ) -> std::io::Result<Self> {
-        if cert_path.exists() && key_path.exists() {
-            let cert_pem = std::fs::read_to_string(cert_path)?;
-            let key_pem = std::fs::read_to_string(key_path)?;
-            let key_pair = KeyPair::from_pem(&key_pem)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            let params = CertificateParams::from_ca_cert_pem(&cert_pem)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            let cert = params
-                .self_signed(&key_pair)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            tracing::info!(cert = %cert_path.display(), "loaded CA from disk");
-            Ok(Self::new(cert, key_pair))
-        } else {
-            let ca = Self::generate();
-            std::fs::write(cert_path, ca.cert_pem())?;
-            std::fs::write(key_path, ca.key_pair.serialize_pem())?;
-            // Key must stay private.
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o600))?;
+        match (cert_path.exists(), key_path.exists()) {
+            (true, true) => {
+                let cert_pem = std::fs::read_to_string(cert_path)?;
+                let key_pem = std::fs::read_to_string(key_path)?;
+                let key_pair = KeyPair::from_pem(&key_pem)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                let original_der = CertificateDer::from_pem_slice(cert_pem.as_bytes())
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                let (_, original) = x509_parser::parse_x509_certificate(original_der.as_ref())
+                    .map_err(|e| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())
+                    })?;
+                let private_key_public = key_pair.public_key_der();
+                if original.public_key().raw != private_key_public.as_slice() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "CA certificate and private key do not match",
+                    ));
+                }
+                let params = CertificateParams::from_ca_cert_pem(&cert_pem)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                let cert = params
+                    .self_signed(&key_pair)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                tracing::info!(cert = %cert_path.display(), "loaded CA from disk");
+                Ok(Self::new(cert, key_pair))
             }
-            tracing::info!(
-                cert = %cert_path.display(),
-                key = %key_path.display(),
-                "generated CA and wrote it to disk — install the cert in the client trust store"
-            );
-            Ok(ca)
+            (false, false) => {
+                let ca = Self::generate();
+                std::fs::write(cert_path, ca.cert_pem())?;
+                std::fs::write(key_path, ca.key_pair.serialize_pem())?;
+                // Key must stay private.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o600))?;
+                }
+                tracing::info!(
+                    cert = %cert_path.display(),
+                    key = %key_path.display(),
+                    "generated CA and wrote it to disk — install the cert in the client trust store"
+                );
+                Ok(ca)
+            }
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "CA certificate and private key must either both exist or both be absent",
+            )),
         }
     }
 

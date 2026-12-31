@@ -27,6 +27,65 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
         .to_vec()
 }
 
+fn decode_query_component(input: &str) -> Result<Vec<u8>, String> {
+    let bytes = input.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("invalid percent escape in SigV4 query".into());
+            }
+            let high = (bytes[i + 1] as char)
+                .to_digit(16)
+                .ok_or("invalid percent escape in SigV4 query")?;
+            let low = (bytes[i + 2] as char)
+                .to_digit(16)
+                .ok_or("invalid percent escape in SigV4 query")?;
+            decoded.push(((high << 4) | low) as u8);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    Ok(decoded)
+}
+
+fn aws_uri_encode(input: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(input.len());
+    for &byte in input {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push('%');
+            encoded.push(HEX[(byte >> 4) as usize] as char);
+            encoded.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    encoded
+}
+
+fn canonical_query(query: Option<&str>) -> Result<String, String> {
+    let mut params = Vec::new();
+    if let Some(query) = query {
+        for param in query.split('&').filter(|param| !param.is_empty()) {
+            let (name, value) = param.split_once('=').unwrap_or((param, ""));
+            params.push((
+                aws_uri_encode(&decode_query_component(name)?),
+                aws_uri_encode(&decode_query_component(value)?),
+            ));
+        }
+    }
+    params.sort_unstable();
+    Ok(params
+        .into_iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect::<Vec<_>>()
+        .join("&"))
+}
+
 #[derive(Debug)]
 pub struct AwsSigner {
     pub access_key: String,
@@ -259,14 +318,8 @@ impl AwsSigner {
             .collect::<Vec<_>>()
             .join(";");
 
-        // Canonical query string: sorted, already-encoded params.
-        let mut params: Vec<&str> = req
-            .uri()
-            .query()
-            .map(|q| q.split('&').filter(|p| !p.is_empty()).collect())
-            .unwrap_or_default();
-        params.sort_unstable();
-        let canonical_query = params.join("&");
+        // Canonicalize and sort query names and values using AWS URI encoding.
+        let canonical_query = canonical_query(req.uri().query())?;
 
         let canonical_request = format!(
             "{}\n{}\n{}\n{}\n{}\n{}",

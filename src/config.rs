@@ -18,9 +18,9 @@ use crate::vault::{ValueSource, VaultClients, VaultConfig, VaultLocation, VaultR
 pub struct Config {
     /// Listen address of the proxy.
     pub listen: String,
-    /// CA certificate path (PEM). Generated if missing.
+    /// CA certificate path (PEM). Generated when both CA files are missing.
     pub ca_cert: PathBuf,
-    /// CA private key path (PEM). Generated if missing.
+    /// CA private key path (PEM). Generated when both CA files are missing.
     pub ca_key: PathBuf,
     /// Extra upstream CA certificates (PEM), added to the webpki root store
     /// used to verify origin servers. Relative to the config file.
@@ -158,7 +158,12 @@ impl Config {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 std::fs::write(path, EXAMPLE)?;
                 tracing::info!(path = %path.display(), "wrote example config");
-                Ok((Self::default(), PathBuf::from(".")))
+                let dir = path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from("."));
+                Ok((Self::default(), dir))
             }
             Err(e) => Err(e),
         }
