@@ -250,11 +250,6 @@ impl Config {
 
         for (i, pc) in self.policies.iter().enumerate() {
             let modifies = !matches!(pc.action, ActionConfig::Block { .. });
-            if modifies && engine.fallback != Fallback::Block {
-                return Err(invalid(format!(
-                    "policy #{i}: modify and signing rules require fallback: block"
-                )));
-            }
             let host = pc.r#match.host.as_ref().map(|h| h.to_ascii_lowercase());
             if modifies && host.is_none() {
                 return Err(invalid(format!(
