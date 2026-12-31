@@ -3,14 +3,14 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::aws_sigv4::AwsSignerProvider;
+use crate::github_app::GithubApp;
+use crate::vault::{ValueSource, VaultClients};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use bytes::Bytes;
 use http::header::HeaderName;
 use http::{HeaderValue, Method, Request, StatusCode};
 use http_body_util::combinators::BoxBody;
-
-use crate::aws_sigv4::AwsSignerProvider;
-use crate::github_app::GithubApp;
-use crate::vault::{ValueSource, VaultClients};
 
 pub type BoxedBody = BoxBody<Bytes, hyper::Error>;
 
@@ -20,10 +20,18 @@ pub struct Matcher {
     pub host: Option<String>,
     pub exact_host: bool,
     pub port: Option<u16>,
-    pub headers: Vec<(HeaderName, String)>,
+    pub headers: Vec<(HeaderName, HeaderMatcher)>,
     pub methods: Vec<Method>,
     /// Exact, encoded paths; the query string is not matched.
     pub paths: Vec<String>,
+}
+
+#[derive(Debug)]
+pub enum HeaderMatcher {
+    Any,
+    PefectMatch(String),
+    BasicAuth { username: String, password: String },
+    BearerAuth { token: String },
 }
 
 impl Matcher {
@@ -53,7 +61,49 @@ impl Matcher {
                 let values = req.headers().get_all(name);
                 let mut values = values.iter();
                 match (values.next(), values.next()) {
-                    (Some(v), None) => expected == "*" || v.to_str().is_ok_and(|s| s == expected),
+                    (Some(v), None) => match expected {
+                        HeaderMatcher::Any => true,
+                        HeaderMatcher::PefectMatch(e) => v.to_str().is_ok_and(|s| s == e),
+                        HeaderMatcher::BasicAuth { username, password } => {
+                            let Some(encoded) = v
+                                .to_str()
+                                .unwrap_or_default()
+                                .strip_prefix("Basic ")
+                                .or_else(|| v.to_str().unwrap().strip_prefix("basic "))
+                            else {
+                                return false;
+                            };
+
+                            let decoded = STANDARD.decode(encoded.trim()).unwrap_or_default();
+                            let credentials = String::from_utf8(decoded).unwrap_or_default();
+
+                            let Some((u, p)) = credentials.split_once(':') else {
+                                return false; // Malformed credentials
+                            };
+
+                            username == u && password == p
+                        }
+                        HeaderMatcher::BearerAuth { token } => {
+                            let Some((scheme, t)) = v
+                                .to_str()
+                                .unwrap_or_default()
+                                .split_once(char::is_whitespace)
+                            else {
+                                return false;
+                            };
+
+                            if !scheme.eq_ignore_ascii_case("Bearer") {
+                                return false;
+                            }
+
+                            let t = t.trim();
+                            if t.is_empty() {
+                                return false;
+                            }
+
+                            t == token
+                        }
+                    },
                     _ => false,
                 }
             })
@@ -73,6 +123,13 @@ pub enum ValueTemplate {
         source: ValueSource<String>,
         prefix: String,
         suffix: String,
+    },
+    AuthBasic {
+        username: Box<ValueTemplate>,
+        password: Box<ValueTemplate>,
+    },
+    AuthBearer {
+        token: Box<ValueTemplate>,
     },
 }
 
@@ -176,44 +233,71 @@ impl Engine {
             }
             Action::Modify(templates) => {
                 for (name, tmpl) in templates {
-                    let value = match tmpl {
-                        ValueTemplate::Literal(v) => v.clone(),
-                        ValueTemplate::GithubToken {
-                            name: app,
-                            prefix,
-                            suffix,
-                        } => {
-                            let gh = self.github.get(app).ok_or_else(|| {
-                                tracing::error!(%app, "unknown github_app helper");
-                                StatusCode::INTERNAL_SERVER_ERROR
-                            })?;
-                            let token = gh.token().await.map_err(|e| {
-                                tracing::error!(%app, error = %e, "github token fetch failed");
-                                StatusCode::BAD_GATEWAY
-                            })?;
-                            HeaderValue::from_str(&format!("{prefix}{token}{suffix}"))
-                                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-                        }
-                        ValueTemplate::VaultSecret {
-                            source,
-                            prefix,
-                            suffix,
-                        } => {
-                            let vaults = self
-                                .vaults
-                                .as_ref()
-                                .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
-                            let secret = source.resolve_checked(vaults).await.map_err(|e| {
-                                tracing::error!(error = %e, "Vault header secret fetch failed");
-                                StatusCode::BAD_GATEWAY
-                            })?;
-                            if !secret.validity.valid() {
-                                return Err(StatusCode::BAD_GATEWAY);
+                    async fn run_tmpl(
+                        engine: &Engine,
+                        tmpl: &ValueTemplate,
+                    ) -> Result<HeaderValue, StatusCode> {
+                        match tmpl {
+                            ValueTemplate::Literal(v) => Ok(v.clone()),
+                            ValueTemplate::GithubToken {
+                                name: app,
+                                prefix,
+                                suffix,
+                            } => {
+                                let gh = engine.github.get(app).ok_or_else(|| {
+                                    tracing::error!(%app, "unknown github_app helper");
+                                    StatusCode::INTERNAL_SERVER_ERROR
+                                })?;
+                                let token = gh.token().await.map_err(|e| {
+                                    tracing::error!(%app, error = %e, "github token fetch failed");
+                                    StatusCode::BAD_GATEWAY
+                                })?;
+                                HeaderValue::from_str(&format!("{prefix}{token}{suffix}"))
+                                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
                             }
-                            HeaderValue::from_str(&format!("{prefix}{}{suffix}", secret.value))
-                                .map_err(|_| StatusCode::BAD_GATEWAY)?
+                            ValueTemplate::VaultSecret {
+                                source,
+                                prefix,
+                                suffix,
+                            } => {
+                                let vaults = engine
+                                    .vaults
+                                    .as_ref()
+                                    .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+                                let secret = source.resolve_checked(vaults).await.map_err(|e| {
+                                    tracing::error!(error = %e, "Vault header secret fetch failed");
+                                    StatusCode::BAD_GATEWAY
+                                })?;
+                                if !secret.validity.valid() {
+                                    return Err(StatusCode::BAD_GATEWAY);
+                                }
+                                HeaderValue::from_str(&format!("{prefix}{}{suffix}", secret.value))
+                                    .map_err(|_| StatusCode::BAD_GATEWAY)
+                            }
+                            ValueTemplate::AuthBasic { username, password } => {
+                                let u = Box::pin(run_tmpl(engine, username)).await?;
+                                let p = Box::pin(run_tmpl(engine, password)).await?;
+                                let credentials = format!(
+                                    "{}:{}",
+                                    u.to_str().unwrap_or(""),
+                                    p.to_str().unwrap_or("")
+                                );
+                                let encoded = STANDARD.encode(credentials);
+                                Ok(HeaderValue::from_str(&format!("Basic {encoded}"))
+                                    .expect("valid base64 is valid header value"))
+                            }
+                            ValueTemplate::AuthBearer { token } => {
+                                let t = Box::pin(run_tmpl(engine, token)).await?;
+
+                                Ok(HeaderValue::from_str(&format!(
+                                    "Bearer {}",
+                                    t.to_str().expect("valid header value")
+                                ))
+                                .expect("valid header value"))
+                            }
                         }
-                    };
+                    }
+                    let value = run_tmpl(self, tmpl).await?;
                     req.headers_mut().insert(name.clone(), value);
                     tracing::info!(%host, header = %name, "header modified by policy");
                 }

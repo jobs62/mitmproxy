@@ -11,7 +11,7 @@ tokens and AWS Signature Version 4.
 
 - Plain HTTP forwarding and HTTPS interception via `CONNECT` + per-host forged certificates
 - Policy engine: block host suffixes; modify or sign only for an exact HTTPS host and port, optionally matching headers, methods and paths
-- Header value templates: `Bearer ${github_app:myapp}`
+- Header matching and rewriting for Basic and Bearer credentials, with GitHub App token templates
 - **GitHub App helper**: forges the app JWT (RS256), fetches the installation access token, caches it until expiry
 - **AWS SigV4 helper**: signs requests in place, no AWS SDK (aws-lc-rs HMAC/SHA256)
 - **Vault/OpenBao helper**: supplies rotating credentials to AWS and GitHub helpers
@@ -62,10 +62,10 @@ policies:
   - match:
       host: api.github.com
       headers:
-        Authorization: "Bearer placeholder"
+        Authorization: {token: placeholder}
     action:
       modify:
-        Authorization: "Bearer ${github_app:myapp}"
+        Authorization: {token: "${github_app:myapp}"}
 ```
 
 Full schema and examples: [docs/configuration.md](docs/configuration.md),
@@ -97,7 +97,8 @@ cluster setup, client trust, and the end-to-end test.
 
 Policies with header, method, or path conditions are evaluated after decryption.
 Unconditional host blocks are enforced at `CONNECT` time. The default fallback is
-`block`; modifying or signing rules require it.
+`block`. With `passthrough`, unmatched traffic is forwarded without modification.
+Modify and signing rules still require HTTPS and an exact host and port.
 
 The proxy is not an isolation or egress boundary. Any client that can reach it can
 use permitted operations. Protect its CA key and credentials, restrict access, use

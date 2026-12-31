@@ -652,7 +652,6 @@ policies:
     #[test]
     fn security_configuration_rejects_unsafe_rules() {
         for yaml in [
-            "fallback: passthrough\npolicies:\n  - match: {host: example.com}\n    action: {modify: {authorization: secret}}\n",
             "policies:\n  - match: {}\n    action: {modify: {authorization: secret}}\n",
             "policies:\n  - match: {host: '*.example.com'}\n    action: {modify: {authorization: secret}}\n",
             "policies:\n  - match: {host: example.com}\n    action: {modify: {host: evil.example}}\n",

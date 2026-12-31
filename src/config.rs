@@ -10,7 +10,7 @@ use serde::Deserialize;
 
 use crate::aws_sigv4::{AwsCredentialsSource, AwsSignerProvider};
 use crate::github_app::GithubApp;
-use crate::policy::{Action, Engine, Fallback, Matcher, Policy, ValueTemplate};
+use crate::policy::{Action, Engine, Fallback, HeaderMatcher, Matcher, Policy, ValueTemplate};
 use crate::vault::{ValueSource, VaultClients, VaultConfig, VaultLocation, VaultReference};
 
 #[derive(Debug, Deserialize)]
@@ -72,9 +72,17 @@ pub struct MatchConfig {
     /// Block rules match subdomains; modifying rules require an exact host.
     pub host: Option<String>,
     pub port: Option<u16>,
-    pub headers: HashMap<String, String>,
+    pub headers: HashMap<String, MatchHeaderConfig>,
     pub methods: Vec<String>,
     pub paths: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum MatchHeaderConfig {
+    String(String),
+    BasicAuth { username: String, password: String },
+    BearerAuth { token: String },
 }
 
 #[derive(Debug, Deserialize)]
@@ -96,6 +104,13 @@ pub enum ActionConfig {
 pub enum HeaderValueConfig {
     Template(String),
     Vault(VaultHeaderConfig),
+    AuthBasic {
+        username: Box<HeaderValueConfig>,
+        password: Box<HeaderValueConfig>,
+    },
+    AuthBearer {
+        token: Box<HeaderValueConfig>,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -250,11 +265,6 @@ impl Config {
 
         for (i, pc) in self.policies.iter().enumerate() {
             let modifies = !matches!(pc.action, ActionConfig::Block { .. });
-            if modifies && engine.fallback != Fallback::Block {
-                return Err(invalid(format!(
-                    "policy #{i}: modify and signing rules require fallback: block"
-                )));
-            }
             let host = pc.r#match.host.as_ref().map(|h| h.to_ascii_lowercase());
             if modifies && host.is_none() {
                 return Err(invalid(format!(
@@ -298,7 +308,30 @@ impl Config {
                     .iter()
                     .map(|(k, v)| {
                         HeaderName::from_str(k)
-                            .map(|n| (n, v.clone()))
+                            .map(|n| {
+                                (
+                                    n,
+                                    match v {
+                                        MatchHeaderConfig::String(s) if s == "*" => {
+                                            HeaderMatcher::Any
+                                        }
+                                        MatchHeaderConfig::String(s) => {
+                                            HeaderMatcher::PefectMatch(s.clone())
+                                        }
+                                        MatchHeaderConfig::BasicAuth { username, password } => {
+                                            HeaderMatcher::BasicAuth {
+                                                username: username.clone(),
+                                                password: password.clone(),
+                                            }
+                                        }
+                                        MatchHeaderConfig::BearerAuth { token } => {
+                                            HeaderMatcher::BearerAuth {
+                                                token: token.clone(),
+                                            }
+                                        }
+                                    },
+                                )
+                            })
                             .map_err(|e| invalid(format!("policy #{i} match header {k:?}: {e}")))
                     })
                     .collect::<std::io::Result<Vec<_>>>()?,
@@ -334,6 +367,7 @@ impl Config {
                                     "policy #{i}: cannot modify hop-by-hop or Host header {k:?}"
                                 )));
                             }
+
                             let template = match v {
                                 HeaderValueConfig::Template(value) => ValueTemplate::parse(value)
                                     .map_err(|e| {
@@ -345,6 +379,43 @@ impl Config {
                                         source: ValueSource::Vault(Box::new(value.source.clone())),
                                         prefix: value.prefix.clone(),
                                         suffix: value.suffix.clone(),
+                                    }
+                                }
+                                HeaderValueConfig::AuthBasic { username, password } => {
+                                    match (username.as_ref(), password.as_ref()) {
+                                        (
+                                            HeaderValueConfig::Template(u),
+                                            HeaderValueConfig::Template(p),
+                                        ) => {
+                                            let uv = ValueTemplate::parse(u).map_err(|e| {
+                                                invalid(format!("policy #{i} header {k:?}: {e}"))
+                                            })?;
+                                            let pv = ValueTemplate::parse(p).map_err(|e| {
+                                                invalid(format!("policy #{i} header {k:?}: {e}"))
+                                            })?;
+
+                                            ValueTemplate::AuthBasic {
+                                                username: Box::new(uv),
+                                                password: Box::new(pv),
+                                            }
+                                        },
+                                        _ => return Err(invalid(format!(
+                                            "policy #{i} header {k:?}: AuthBasic requires both username and password to be templates"
+                                        )))
+                                    }
+                                }
+                                HeaderValueConfig::AuthBearer { token } => {
+                                    match token.as_ref() {
+                                            HeaderValueConfig::Template(u) => {
+                                            let tv = ValueTemplate::parse(u).map_err(|e| {
+                                                invalid(format!("policy #{i} header {k:?}: {e}"))
+                                            })?;
+
+                                            ValueTemplate::AuthBearer { token: Box::new(tv) }
+                                        },
+                                        _ => return Err(invalid(format!(
+                                            "policy #{i} header {k:?}: AuthBasic requires both username and password to be templates"
+                                        )))
                                     }
                                 }
                             };
